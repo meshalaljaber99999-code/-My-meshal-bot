@@ -577,7 +577,7 @@ def compute_indicators(sb):
     er = abs(last[-1] - last[0]) / path if path > 0 else 0.0
     sides = [sign(c - vwap) for c in last]
     crosses = sum(1 for i in range(1, len(sides)) if sides[i] and sides[i - 1] and sides[i] != sides[i - 1])
-    
+
     # --- إضافة صائد الانفجارات: رصد الاختناق السعري ---
     c20 = closes[-20:]
     squeeze = False
@@ -593,7 +593,7 @@ def compute_indicators(sb):
             "vr": vr, "day_open": sb[0]["open"], "day_hi": max(b["high"] for b in sb),
             "day_lo": min(b["low"] for b in sb), "or_hi": max(b["high"] for b in orb) if or_ok else None,
             "or_lo": min(b["low"] for b in orb) if or_ok else None, "closes5": five_min_closes(sb),
-            "er": er, "crosses": crosses, "t": sb[-1]["t"].isoformat(), 
+            "er": er, "crosses": crosses, "t": sb[-1]["t"].isoformat(),
             "squeeze": squeeze}
 
 
@@ -827,20 +827,24 @@ def collect_levels(price, ind, chain, scale):
     return {"room_up": room_up, "room_dn": room_dn, "target_up": tgt_up, "target_dn": tgt_dn}
 
 
-W = {"trend1": 10, "trend5": 12, "vwap": 10, "mom": 6, "rsi": 5, "vol": 7, "orb": 10,
-     "heavy": 8, "parity": 6, "analog": 16}
+# [تعديل 1] وزن trend5 من 12 إلى 6 | [تعديل 2] إضافة وزن vpos (موقع السعر من VWAP + نطاق الافتتاح)
+W = {"trend1": 10, "trend5": 6, "vwap": 10, "mom": 6, "rsi": 5, "vol": 7, "orb": 10,
+     "heavy": 8, "parity": 6, "analog": 16, "vpos": 8}
 
 
 def score_market(ind, chain, vs, regime, heavy, analog, levels):
     p, scale = ind["price"], ind["scale"]
     c = {}
     c["trend1"] = clamp((ind["ema9"] - ind["ema21"]) / (0.35 * scale), -1, 1)
+    z = (p - ind["vwap"]) / ind["sigma"]          # [تعديل] نُقل للأعلى لاستخدامه في trend5
     e3, e8 = ema(ind["closes5"], 3), ema(ind["closes5"], 8)
     if e3 is None or e8 is None: c["trend5"] = 0.0
     elif e3 > e8 and p > e8: c["trend5"] = 1.0
     elif e3 < e8 and p < e8: c["trend5"] = -1.0
     else: c["trend5"] = 0.3 if e3 > e8 else -0.3
-    z = (p - ind["vwap"]) / ind["sigma"]
+    # [تعديل 1] تضعيف trend5 الصاعد إلى النصف إذا السعر تحت VWAP بأكثر من 1σ
+    if c["trend5"] > 0 and z < -1.0:
+        c["trend5"] *= 0.5
     c["vwap"] = clamp(z / 1.5, -1, 1) if abs(z) <= 2.2 else -0.3 * sign(z)
     cl = ind["closes"]
     c["mom"] = clamp((cl[-1] - cl[-4]) / (ind["atr1"] * math.sqrt(3)) / 1.5, -1, 1)
@@ -852,6 +856,12 @@ def score_market(ind, chain, vs, regime, heavy, analog, levels):
         if p > ind["or_hi"]: orv = 1.0 if p - ind["or_hi"] < 1.2 * scale else 0.4
         elif p < ind["or_lo"]: orv = -1.0 if ind["or_lo"] - p < 1.2 * scale else -0.4
     c["orb"] = orv
+    # [تعديل 2] مكوّن موقع من VWAP: تحت VWAP وتحت قاع OR = هبوط، فوق VWAP وفوق قمة OR = صعود
+    vpos = 0.0
+    if ind["or_hi"]:
+        if p < ind["vwap"] and p < ind["or_lo"]: vpos = -1.0
+        elif p > ind["vwap"] and p > ind["or_hi"]: vpos = 1.0
+    c["vpos"] = vpos
     c["heavy"] = heavy
     c["parity"] = clamp((chain["parity"] - p) / (0.3 * scale), -1, 1) if chain and chain.get("parity") else 0.0
     if analog:
@@ -1120,7 +1130,7 @@ def submit_entry(meta, step):
     syms = [meta["symbol"]] if meta["kind"] == "SINGLE" else [meta["long_symbol"], meta["short_symbol"]]
     for s in syms: validate_symbol(s)
     snaps = get_option_snapshots(syms)
-    
+
     # 1. حالة العقد المفرد (لم تتغير)
     if meta["kind"] == "SINGLE":
         price = entry_frac_price(meta, snaps, ENTRY_STEPS[step])
@@ -1130,19 +1140,19 @@ def submit_entry(meta, step):
         meta.update(status="PENDING_ENTRY", entry_step=step, step_at=utc_iso(), entry_limit=abs(price),
                     entry_filled=0, entry_average_price=None, exit_order_id=None, exit_attempts=0,
                     realized_pnl=meta.get("realized_pnl", 0.0), order_id=r["id"])
-        
+
     # 2. حالة السبريد (نظام الـ Legging الجديد)
     else:
         lq = extract_quote(snaps.get(meta["long_symbol"]))
         if not lq: raise EntryBlocked("لا سعر حديث للعقد الأول (Long).")
-        
+
         # نحاول نصطاد العقد الأول بسعر أقرب للـ Bid لتقليل التكلفة
         leg1_price = round(lq["bid"] + ENTRY_STEPS[step] * (lq["ask"] - lq["bid"]), 2)
         leg1_price = max(0.01, leg1_price)
-        
+
         payload = {"symbol": meta["long_symbol"], "qty": str(meta["quantity"]), "side": "buy", "type": "limit",
                    "time_in_force": "day", "limit_price": f"{leg1_price:.2f}", "position_intent": "buy_to_open"}
-        
+
         r = submit_order_payload(payload)
         meta.update(status="PENDING_LEG1", entry_step=step, step_at=utc_iso(), leg1_limit=leg1_price,
                     leg1_order_id=r["id"], entry_filled=0, exit_order_id=None, exit_attempts=0,
@@ -1170,7 +1180,7 @@ def handle_entry_order(oid, meta):
         update_order_record(oid, order)
         status = str(order.get("status", "")).lower()
         filled = int(safe_float(order.get("filled_qty"), 0) or 0)
-        
+
         if status in FINAL:
             if filled > 0:
                 avg = abs(safe_float(order.get("filled_avg_price"), meta.get("entry_limit", 0.0)))
@@ -1193,21 +1203,21 @@ def handle_entry_order(oid, meta):
         if not order: return
         status = str(order.get("status", "")).lower()
         filled = int(safe_float(order.get("filled_qty"), 0) or 0)
-        
+
         if status in FINAL:
             if filled > 0:
                 meta["leg1_avg"] = safe_float(order.get("filled_avg_price"), meta.get("leg1_limit", 0.0))
                 meta["leg1_filled"] = filled
                 meta["status"] = "PENDING_LEG2"
-                
+
                 # إطلاق العقد الثاني (البيع) فوراً لضمان اكتمال السبريد!
                 snaps = get_option_snapshots([meta["short_symbol"]])
                 sq = extract_quote(snaps.get(meta["short_symbol"]))
                 leg2_price = round(sq["bid"] + 0.1 * (sq["ask"] - sq["bid"]), 2) if sq else 0.01
-                
+
                 p2 = {"symbol": meta["short_symbol"], "qty": str(filled), "side": "sell", "type": "limit",
                       "time_in_force": "day", "limit_price": f"{max(0.01, leg2_price):.2f}", "position_intent": "sell_to_open"}
-                
+
                 r2 = submit_order_payload(p2)
                 meta.update(leg2_order_id=r2["id"], leg2_limit=leg2_price, step_at=utc_iso())
                 save_state()
@@ -1226,14 +1236,14 @@ def handle_entry_order(oid, meta):
         if not order2: return
         status2 = str(order2.get("status", "")).lower()
         filled2 = int(safe_float(order2.get("filled_qty"), 0) or 0)
-        
+
         if status2 in FINAL:
             if filled2 > 0:
                 # اكتمل السبريد بنجاح! نقوم بحساب التكلفة الإجمالية بدقة
                 leg2_avg = safe_float(order2.get("filled_avg_price"), meta.get("leg2_limit", 0.0))
                 net_avg = meta["leg1_avg"] - leg2_avg  # التكلفة الصافية
                 risk_base = meta["width"] - abs(net_avg) if meta.get("credit") else abs(net_avg)
-                
+
                 meta.update(status="OPEN", entry_filled=filled2, entry_average_price=abs(net_avg),
                             risk_base=risk_base, opened_at=utc_iso(), peak_return=0.0, partial_done=False)
                 STATE["trades_today"] += 1
@@ -1242,13 +1252,13 @@ def handle_entry_order(oid, meta):
             else:
                 # لم يتنفذ العقد الثاني؟ نرسل أمر ماركت فوراً لمنع الانكشاف (Naked Long Risk)
                 log.warning("LEG 2 FAILED TO FILL! Converting to MARKET order to lock spread.")
-                p2_market = {"symbol": meta["short_symbol"], "qty": str(meta["leg1_filled"]), "side": "sell", 
+                p2_market = {"symbol": meta["short_symbol"], "qty": str(meta["leg1_filled"]), "side": "sell",
                              "type": "market", "time_in_force": "day", "position_intent": "sell_to_open"}
                 r_market = submit_order_payload(p2_market)
                 meta["leg2_order_id"] = r_market["id"]
                 save_state()
             return
-        
+
         # إذا تأخر التنفيذ لأكثر من 5 ثوانٍ، نعيد إرساله بسعر السوق
         if seconds_since(meta.get("step_at")) > 5:
             cancel_order(leg2_id)
@@ -1384,7 +1394,7 @@ def decide_exit(meta, ret, held, price):
     if peak >= BREAKEVEN_AFTER and ret < 0.02: return "BREAKEVEN_STOP"
     if ret >= TP_FULL: return "TAKE_PROFIT"
     if peak >= TRAIL_ACTIVATE and peak - ret >= max(0.15, 0.35 * peak): return "TRAILING"
-    
+
     # --- إضافة صائد الانفجارات: الهروب عند موت الزخم ---
     if meta.get("pre_breakout") and peak >= 0.15: # إذا ربحنا 15% أو أكثر من الانفجار الاستباقي
         ind_ctx = CTX.get("ind")
@@ -1565,10 +1575,10 @@ def evaluate_and_enter():
     save_state()
     if d == 0 or not chain:
         return None
-        
+
     mx0 = meta_features(sc, analog, None, vs, regime)
     need = CONV_MIN + (0 if analog else 10)
-    
+
     # --- تعديل صائد الانفجارات (الهجوم الاستباقي بدون تكرار) ---
     is_pre_breakout = False
     heavy_val = heavy_bias()
