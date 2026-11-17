@@ -46,25 +46,29 @@ if STRATEGY_MODE not in ("AUTO", "SINGLES") and STRATEGY_MODE not in ALL_STRATEG
     raise RuntimeError(f"STRATEGY_MODE غير صالح: {STRATEGY_MODE}")
 
 # --- Risk (مرنة، تتدرج حسب القناعة)
-RISK_BASE = 0.02
-RISK_MAX = 0.04
-MAX_DAILY_DRAWDOWN = 0.06
-MAX_PREMIUM_FRACTION = 0.05
-MAX_OPEN_POSITIONS = 2
-MAX_TRADES_PER_DAY = 8
-MAX_CONSECUTIVE_LOSSES = 4
-MAX_CONTRACTS = 20
+# ===== SAFER PAPER CONFIG =====
+RISK_BASE = 0.005
+RISK_MAX = 0.01
+MAX_DAILY_DRAWDOWN = 0.02
+MAX_PREMIUM_FRACTION = 0.02
+MAX_OPEN_POSITIONS = 1
+MAX_TRADES_PER_DAY = 3
+MAX_CONSECUTIVE_LOSSES = 2
+MAX_CONTRACTS = 3
+
 SINGLE_RISK_FRACTION = 0.60
 ADD_ON_MIN_RETURN = 0.25
 
-# --- Conviction / edge
-CONV_MIN = 30
+CONV_MIN = 65
 MIN_EV_RATIO = 0.02
-META_MIN_N = 10**9
-META_MIN_P = 0.42
-SHADOW_MIN_SCORE = 20
+META_MIN_N = 150
+META_MIN_P = 0.52
+
+SHADOW_MIN_SCORE = 50
 SHADOW_HORIZON = 15
 SHADOW_WIN_ATR = 0.25
+
+STRATEGY_MODE = "SINGLES"
 
 # --- Options selection
 TARGET_DELTA_MIN, TARGET_DELTA_MAX, TARGET_DELTA = 0.38, 0.68, 0.50
@@ -1006,15 +1010,11 @@ def build_vertical(kind, chain, moves):
 
 
 def candidate_strategies(d, vs, regime):
-    if STRATEGY_MODE == "SINGLES":
-        return ["CALL"] if d > 0 else ["PUT"]
-    c = ["CALL", "BULL_CALL_SPREAD", "BULL_PUT_SPREAD"] if d > 0 else ["PUT", "BEAR_PUT_SPREAD", "BEAR_CALL_SPREAD"]
-    if STRATEGY_MODE != "AUTO": return [x for x in c if x == STRATEGY_MODE]
-    if minutes_ny() >= LATE_SPREAD_AFTER: c = [x for x in c if x not in ("CALL", "PUT")]
-    if vs["iv_ratio"] > 1.3: c = [x for x in c if x not in ("CALL", "PUT")]
-    if vs["iv_ratio"] < 0.8: c = [x for x in c if "PUT_SPREAD" not in x or "BEAR" in x or "BULL_CALL" in x or True and x.startswith(("BEAR_PUT", "BULL_CALL")) or x in ("CALL", "PUT")]
-    return c
-
+    if d > 0:
+        return ["CALL"]
+    if d < 0:
+        return ["PUT"]
+    return []
 
 def build_candidate(strategy, chain, moves):
     if strategy in ("CALL", "PUT"): return build_single(strategy.lower(), chain, moves)
