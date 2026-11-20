@@ -1,12 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-صَفاء التحليل v115.0 | SPY 0-DTE | ADAPTIVE ENGINE | PAPER ONLY
+صَفاء التحليل v115.1 | SPY 0-DTE | ADAPTIVE ENGINE | PAPER ONLY
 - Conviction score + graded sizing     - Analog forecasting (kNN)
-- EV engine (edge vs option price)     - Meta-labeling (online logistic)
+- EV engine (edge vs option price)     - Meta-labeling (online logistic, advisory)
 - Thompson sampling over strategies    - Volatility engine (straddle vs realized)
 - Put-call parity + gamma walls        - Levels / ORB / heavy-weights
 - Smart exits (partial/BE/trail/time/reversal/level/invalidation)
-- Mid-price entry escalation           - Shadow mode + daily report
+- Mid-price entry escalation (FIXED)   - Shadow mode + daily report
 """
 import os, sys, json, time, uuid, math, re, logging, hashlib, random, shutil
 from pathlib import Path
@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 # ========================= 1) CONFIG =========================
-VERSION = "115.0"
+VERSION = "115.1"
 UNDERLYING = "SPY"
 NY = ZoneInfo("America/New_York")
 UTC = timezone.utc
@@ -45,8 +45,7 @@ STRATEGY_MODE = os.getenv("STRATEGY_MODE", "SINGLES").upper()
 if STRATEGY_MODE not in ("AUTO", "SINGLES") and STRATEGY_MODE not in ALL_STRATEGIES:
     raise RuntimeError(f"STRATEGY_MODE غير صالح: {STRATEGY_MODE}")
 
-# --- Risk (مرنة، تتدرج حسب القناعة)
-# ===== SAFER PAPER CONFIG =====
+# --- Risk
 RISK_BASE = 0.005
 RISK_MAX = 0.01
 MAX_DAILY_DRAWDOWN = 0.02
@@ -59,12 +58,13 @@ MAX_CONTRACTS = 3
 SINGLE_RISK_FRACTION = 0.60
 ADD_ON_MIN_RETURN = 0.25
 
-CONV_MIN = 65
-MIN_EV_RATIO = 0.02
-META_MIN_N = 150
+# [v115.1] بوابات أخف
+CONV_MIN = 50
+MIN_EV_RATIO = -0.05
+META_MIN_N = 10 ** 9          # النموذج الثاني استشاري فقط
 META_MIN_P = 0.52
 
-SHADOW_MIN_SCORE = 50
+SHADOW_MIN_SCORE = 40
 SHADOW_HORIZON = 15
 SHADOW_WIN_ATR = 0.25
 
@@ -73,16 +73,16 @@ STRATEGY_MODE = "SINGLES"
 # --- Options selection
 TARGET_DELTA_MIN, TARGET_DELTA_MAX, TARGET_DELTA = 0.38, 0.68, 0.50
 SPREAD_DELTA_MIN, SPREAD_DELTA_MAX = 0.10, 0.70
-MAX_SPREAD_PERCENT = 0.15
+MAX_SPREAD_PERCENT = 0.25     # [v115.1] كان 0.15
 MIN_OPTION_ASK, MAX_OPTION_ASK = 0.15, 9.00
 STRIKE_WINDOW = 15.0
 SPREAD_MIN_WIDTH, SPREAD_MAX_WIDTH = 1.0, 5.0
 SPREAD_MAX_DEBIT, SPREAD_MIN_CREDIT = 3.5, 0.12
-MAX_OPTION_QUOTE_AGE = 90
+MAX_OPTION_QUOTE_AGE = 180    # [v115.1] كان 90
 
 # --- Exits
 HARD_STOP = 0.45
-STOP_ATR_MULT = 0.9          # إبطال الفكرة على سعر SPY بوحدات ATR15
+STOP_ATR_MULT = 0.9
 BREAKEVEN_AFTER = 0.20
 PARTIAL_AT = 0.30
 TP_FULL = 0.90
@@ -90,7 +90,7 @@ TRAIL_ACTIVATE = 0.40
 TIME_STOP_SEC = 900
 REVERSAL_CONV = 55
 
-# --- Times (دقائق من منتصف الليل بتوقيت نيويورك)
+# --- Times
 ENTRY_START = 9 * 60 + 55
 ENTRY_END = 14 * 60
 LATE_SPREAD_AFTER = 14 * 60
@@ -101,22 +101,21 @@ DEAD_ZONE = (11 * 60 + 30, 13 * 60 + 30)
 SCAN_SECONDS = 10
 REQUEST_TIMEOUT = 15
 MAX_API_RETRIES = 3
-ENTRY_STEPS = [0.30, 0.55, 0.80, 1.00]   # نسبة من bid إلى ask
-ENTRY_STEP_SECONDS = 12
+ENTRY_STEPS = [0.50, 0.80, 1.00]   # [v115.1] أسرع وأقرب للـ ask
+ENTRY_STEP_SECONDS = 10
 EXIT_ORDER_TIMEOUT = 20
 RECONCILE_INTERVAL = 30
 
 # --- Indicators
 RSI_PERIOD = 14
 MIN_SESSION_BARS = 26
-SPY_MAX_BAR_AGE = 150
+SPY_MAX_BAR_AGE = 200         # [v115.1] كان 150
 ANALOG_K = 150
 ANALOG_MIN_ROWS = 400
 HEAVY = ["AAPL", "MSFT", "NVDA", "AMZN"]
 FEED = os.getenv("ALPACA_STOCK_FEED", "iex").lower().strip()
 OPT_FEED = os.getenv("ALPACA_OPTIONS_FEED", "indicative")
 
-# أحداث الأخبار بتوقيت نيويورك: "2026-11-12 08:30,2026-12-09 14:00"
 NEWS_EVENTS_RAW = os.getenv("NEWS_EVENTS_NY", "")
 
 # ========================= 2) LOGGING / EXCEPTIONS =========================
@@ -264,7 +263,7 @@ def default_ledger():
 
 STATE = None
 LEDGER = None
-CTX = {}          # آخر سياق سوق
+CTX = {}
 ANALOG = {"day": None, "rows": [], "retry_at": 0}
 _CACHE = {"clock": (0, None), "account": (0, None), "levels": (None, None), "heavy": (0, 0.0)}
 
@@ -362,7 +361,7 @@ def force_exit_time_reached(): return minutes_ny() >= FORCE_EXIT
 
 def any_pending_orders():
     return any(m.get("status") in ("PENDING_ENTRY", "PENDING_LEG1", "PENDING_LEG2", "PENDING_EXIT")
-           for m in STATE["position_meta"].values())
+               for m in STATE["position_meta"].values())
 
 
 def parse_events():
@@ -582,15 +581,13 @@ def compute_indicators(sb):
     sides = [sign(c - vwap) for c in last]
     crosses = sum(1 for i in range(1, len(sides)) if sides[i] and sides[i - 1] and sides[i] != sides[i - 1])
 
-    # --- إضافة صائد الانفجارات: رصد الاختناق السعري ---
     c20 = closes[-20:]
     squeeze = False
     if len(c20) == 20:
         std20 = std(c20)
-        bb_width = 4 * std20           # عرض بولينجر
-        kc_width = 3 * atr1            # عرض كيلتنر التقريبي
-        squeeze = (bb_width < kc_width) # السعر يختنق ويستعد للانفجار
-    # --------------------------------------------------
+        bb_width = 4 * std20
+        kc_width = 3 * atr1
+        squeeze = (bb_width < kc_width)
 
     return {"price": closes[-1], "prev": closes[-2], "closes": closes, "ema9": e9, "ema21": e21,
             "rsi": rsi, "vwap": vwap, "sigma": sigma, "atr1": atr1, "scale": atr1 * math.sqrt(15),
@@ -831,7 +828,6 @@ def collect_levels(price, ind, chain, scale):
     return {"room_up": room_up, "room_dn": room_dn, "target_up": tgt_up, "target_dn": tgt_dn}
 
 
-# [تعديل 1] وزن trend5 من 12 إلى 6 | [تعديل 2] إضافة وزن vpos (موقع السعر من VWAP + نطاق الافتتاح)
 W = {"trend1": 10, "trend5": 6, "vwap": 10, "mom": 6, "rsi": 5, "vol": 7, "orb": 10,
      "heavy": 8, "parity": 6, "analog": 16, "vpos": 8}
 
@@ -840,27 +836,34 @@ def score_market(ind, chain, vs, regime, heavy, analog, levels):
     p, scale = ind["price"], ind["scale"]
     c = {}
     c["trend1"] = clamp((ind["ema9"] - ind["ema21"]) / (0.35 * scale), -1, 1)
-    z = (p - ind["vwap"]) / ind["sigma"]          # [تعديل] نُقل للأعلى لاستخدامه في trend5
+    z = (p - ind["vwap"]) / ind["sigma"]
     e3, e8 = ema(ind["closes5"], 3), ema(ind["closes5"], 8)
     if e3 is None or e8 is None: c["trend5"] = 0.0
     elif e3 > e8 and p > e8: c["trend5"] = 1.0
     elif e3 < e8 and p < e8: c["trend5"] = -1.0
     else: c["trend5"] = 0.3 if e3 > e8 else -0.3
-    # [تعديل 1] تضعيف trend5 الصاعد إلى النصف إذا السعر تحت VWAP بأكثر من 1σ
     if c["trend5"] > 0 and z < -1.0:
         c["trend5"] *= 0.5
-    c["vwap"] = clamp(z / 1.5, -1, 1) if abs(z) <= 2.2 else -0.3 * sign(z)
+
+    # [v115.1] في الترند لا نقلب الإشارة عند التطرف (كان يعاكس الهبوط/الصعود القوي)
+    if regime == "TREND":
+        c["vwap"] = clamp(z / 1.5, -1, 1)
+    else:
+        c["vwap"] = clamp(z / 1.5, -1, 1) if abs(z) <= 2.2 else -0.3 * sign(z)
+
     cl = ind["closes"]
     c["mom"] = clamp((cl[-1] - cl[-4]) / (ind["atr1"] * math.sqrt(3)) / 1.5, -1, 1)
     r = ind["rsi"]
-    c["rsi"] = 0.3 if r < 22 else -0.3 if r > 78 else clamp((r - 50) / 20, -1, 1)
+    if regime == "TREND":
+        c["rsi"] = clamp((r - 50) / 20, -1, 1)
+    else:
+        c["rsi"] = 0.3 if r < 22 else -0.3 if r > 78 else clamp((r - 50) / 20, -1, 1)
     c["vol"] = clamp(ind["vr"] - 1, 0, 1) * sign(p - ind["prev"])
     orv = 0.0
     if ind["or_hi"]:
         if p > ind["or_hi"]: orv = 1.0 if p - ind["or_hi"] < 1.2 * scale else 0.4
         elif p < ind["or_lo"]: orv = -1.0 if ind["or_lo"] - p < 1.2 * scale else -0.4
     c["orb"] = orv
-    # [تعديل 2] مكوّن موقع من VWAP: تحت VWAP وتحت قاع OR = هبوط، فوق VWAP وفوق قمة OR = صعود
     vpos = 0.0
     if ind["or_hi"]:
         if p < ind["vwap"] and p < ind["or_lo"]: vpos = -1.0
@@ -882,12 +885,15 @@ def score_market(ind, chain, vs, regime, heavy, analog, levels):
     d = 1 if S >= 10 else -1 if S <= -10 else 0
     adj = 0.0
     pen = 0.0
+    trend_run = ind["er"] >= 0.30          # [v115.1]
     if d:
         room = levels["room_up"] if d > 0 else levels["room_dn"]
         adj = 10 * clamp((room - 0.7) / 1.0, -1, 1)
+        if trend_run: adj = max(adj, -3.0)
     near_hi = (ind["day_hi"] - p) < 0.3 * scale
     near_lo = (p - ind["day_lo"]) < 0.3 * scale
-    if (d > 0 and near_hi) or (d < 0 and near_lo):
+    # [v115.1] لا عقوبة "قرب القمة/القاع" وقت الترند القوي
+    if not trend_run and ((d > 0 and near_hi) or (d < 0 and near_lo)):
         if vs["range_used"] > 1.8: pen += 14
         elif vs["range_used"] > 1.3: pen += 8
     if DEAD_ZONE[0] <= minutes_ny() <= DEAD_ZONE[1]: pen += 4
@@ -985,7 +991,7 @@ def build_vertical(kind, chain, moves):
             if not ok: continue
             width = abs(lo["strike"] - sh["strike"])
             if not SPREAD_MIN_WIDTH <= width <= SPREAD_MAX_WIDTH: continue
-            net = lo["quote"]["ask"] - sh["quote"]["bid"]          # موجب = دفع
+            net = lo["quote"]["ask"] - sh["quote"]["bid"]
             dl, ds = abs(lo["greeks"]["delta"]), abs(sh["greeks"]["delta"])
             if debit:
                 if not 0 < net <= SPREAD_MAX_DEBIT or net >= width * 0.8 or ds >= dl: continue
@@ -1015,6 +1021,7 @@ def candidate_strategies(d, vs, regime):
     if d < 0:
         return ["PUT"]
     return []
+
 
 def build_candidate(strategy, chain, moves):
     if strategy in ("CALL", "PUT"): return build_single(strategy.lower(), chain, moves)
@@ -1131,7 +1138,6 @@ def submit_entry(meta, step):
     for s in syms: validate_symbol(s)
     snaps = get_option_snapshots(syms)
 
-    # 1. حالة العقد المفرد (لم تتغير)
     if meta["kind"] == "SINGLE":
         price = entry_frac_price(meta, snaps, ENTRY_STEPS[step])
         payload = {"symbol": meta["symbol"], "qty": str(meta["quantity"]), "side": "buy", "type": "limit",
@@ -1140,19 +1146,13 @@ def submit_entry(meta, step):
         meta.update(status="PENDING_ENTRY", entry_step=step, step_at=utc_iso(), entry_limit=abs(price),
                     entry_filled=0, entry_average_price=None, exit_order_id=None, exit_attempts=0,
                     realized_pnl=meta.get("realized_pnl", 0.0), order_id=r["id"])
-
-    # 2. حالة السبريد (نظام الـ Legging الجديد)
     else:
         lq = extract_quote(snaps.get(meta["long_symbol"]))
         if not lq: raise EntryBlocked("لا سعر حديث للعقد الأول (Long).")
-
-        # نحاول نصطاد العقد الأول بسعر أقرب للـ Bid لتقليل التكلفة
         leg1_price = round(lq["bid"] + ENTRY_STEPS[step] * (lq["ask"] - lq["bid"]), 2)
         leg1_price = max(0.01, leg1_price)
-
         payload = {"symbol": meta["long_symbol"], "qty": str(meta["quantity"]), "side": "buy", "type": "limit",
                    "time_in_force": "day", "limit_price": f"{leg1_price:.2f}", "position_intent": "buy_to_open"}
-
         r = submit_order_payload(payload)
         meta.update(status="PENDING_LEG1", entry_step=step, step_at=utc_iso(), leg1_limit=leg1_price,
                     leg1_order_id=r["id"], entry_filled=0, exit_order_id=None, exit_attempts=0,
@@ -1166,14 +1166,12 @@ def submit_entry(meta, step):
     return r
 
 
-
 def entry_window_ok():
     return (not STATE.get("halted") and entry_time_allowed() and not force_exit_time_reached()
             and not news_state() and market_open())
 
 
 def handle_entry_order(oid, meta):
-    # حالة العقود المفردة القديمة
     if meta.get("status") == "PENDING_ENTRY":
         order = get_order(meta.get("order_id", oid))
         if not order: return
@@ -1190,13 +1188,22 @@ def handle_entry_order(oid, meta):
                 save_state()
                 telegram_send(f"✅ تم الدخول\n{meta['strategy']} × {filled} @ {avg:.2f}\nPAPER")
             else:
+                # [v115.1] تصعيد السعر بدل التخلي: الخطوة التالية من ENTRY_STEPS
                 STATE["position_meta"].pop(oid, None)
                 save_state()
+                nxt = int(meta.get("entry_step", 0)) + 1
+                if nxt < len(ENTRY_STEPS) and entry_window_ok():
+                    try:
+                        submit_entry(meta, nxt)
+                        log.info("ENTRY ESCALATED -> step %s", nxt)
+                    except (EntryBlocked, APIError) as exc:
+                        log.warning("ENTRY ESCALATION STOPPED: %s", exc)
+                else:
+                    log.info("ENTRY NOT FILLED (no more steps).")
             return
         if seconds_since(meta.get("step_at")) > ENTRY_STEP_SECONDS or force_exit_time_reached():
-            cancel_order(oid)
+            cancel_order(meta.get("order_id", oid))
 
-    # المرحلة الأولى من السبريد (شراء الـ Long)
     elif meta.get("status") == "PENDING_LEG1":
         leg1_id = meta.get("leg1_order_id")
         order = get_order(leg1_id)
@@ -1209,15 +1216,12 @@ def handle_entry_order(oid, meta):
                 meta["leg1_avg"] = safe_float(order.get("filled_avg_price"), meta.get("leg1_limit", 0.0))
                 meta["leg1_filled"] = filled
                 meta["status"] = "PENDING_LEG2"
-
-                # إطلاق العقد الثاني (البيع) فوراً لضمان اكتمال السبريد!
                 snaps = get_option_snapshots([meta["short_symbol"]])
                 sq = extract_quote(snaps.get(meta["short_symbol"]))
                 leg2_price = round(sq["bid"] + 0.1 * (sq["ask"] - sq["bid"]), 2) if sq else 0.01
-
                 p2 = {"symbol": meta["short_symbol"], "qty": str(filled), "side": "sell", "type": "limit",
-                      "time_in_force": "day", "limit_price": f"{max(0.01, leg2_price):.2f}", "position_intent": "sell_to_open"}
-
+                      "time_in_force": "day", "limit_price": f"{max(0.01, leg2_price):.2f}",
+                      "position_intent": "sell_to_open"}
                 r2 = submit_order_payload(p2)
                 meta.update(leg2_order_id=r2["id"], leg2_limit=leg2_price, step_at=utc_iso())
                 save_state()
@@ -1229,7 +1233,6 @@ def handle_entry_order(oid, meta):
         if seconds_since(meta.get("step_at")) > ENTRY_STEP_SECONDS or force_exit_time_reached():
             cancel_order(leg1_id)
 
-    # المرحلة الثانية من السبريد (تأكيد اكتمال الصفقة)
     elif meta.get("status") == "PENDING_LEG2":
         leg2_id = meta.get("leg2_order_id")
         order2 = get_order(leg2_id)
@@ -1239,18 +1242,16 @@ def handle_entry_order(oid, meta):
 
         if status2 in FINAL:
             if filled2 > 0:
-                # اكتمل السبريد بنجاح! نقوم بحساب التكلفة الإجمالية بدقة
                 leg2_avg = safe_float(order2.get("filled_avg_price"), meta.get("leg2_limit", 0.0))
-                net_avg = meta["leg1_avg"] - leg2_avg  # التكلفة الصافية
+                net_avg = meta["leg1_avg"] - leg2_avg
                 risk_base = meta["width"] - abs(net_avg) if meta.get("credit") else abs(net_avg)
-
                 meta.update(status="OPEN", entry_filled=filled2, entry_average_price=abs(net_avg),
                             risk_base=risk_base, opened_at=utc_iso(), peak_return=0.0, partial_done=False)
                 STATE["trades_today"] += 1
                 save_state()
-                telegram_send(f"✅ تم اصطياد السبريد (Legging)\n{meta['strategy']} × {filled2}\nصافي التكلفة: {abs(net_avg):.2f}\nPAPER")
+                telegram_send(f"✅ تم اصطياد السبريد (Legging)\n{meta['strategy']} × {filled2}\n"
+                              f"صافي التكلفة: {abs(net_avg):.2f}\nPAPER")
             else:
-                # لم يتنفذ العقد الثاني؟ نرسل أمر ماركت فوراً لمنع الانكشاف (Naked Long Risk)
                 log.warning("LEG 2 FAILED TO FILL! Converting to MARKET order to lock spread.")
                 p2_market = {"symbol": meta["short_symbol"], "qty": str(meta["leg1_filled"]), "side": "sell",
                              "type": "market", "time_in_force": "day", "position_intent": "sell_to_open"}
@@ -1258,8 +1259,6 @@ def handle_entry_order(oid, meta):
                 meta["leg2_order_id"] = r_market["id"]
                 save_state()
             return
-
-        # إذا تأخر التنفيذ لأكثر من 5 ثوانٍ، نعيد إرساله بسعر السوق
         if seconds_since(meta.get("step_at")) > 5:
             cancel_order(leg2_id)
 
@@ -1319,7 +1318,6 @@ def process_orders():
         except Exception:
             log.exception("ORDER ERROR %s", oid)
     save_state()
-
 
 
 # ========================= 16) POSITIONS / RECONCILIATION =========================
@@ -1395,16 +1393,13 @@ def decide_exit(meta, ret, held, price):
     if ret >= TP_FULL: return "TAKE_PROFIT"
     if peak >= TRAIL_ACTIVATE and peak - ret >= max(0.15, 0.35 * peak): return "TRAILING"
 
-    # --- إضافة صائد الانفجارات: الهروب عند موت الزخم ---
-    if meta.get("pre_breakout") and peak >= 0.15: # إذا ربحنا 15% أو أكثر من الانفجار الاستباقي
+    if meta.get("pre_breakout") and peak >= 0.15:
         ind_ctx = CTX.get("ind")
         sc_ctx = CTX.get("score")
         if ind_ctx and sc_ctx:
             mom_val = sc_ctx.get("parts", {}).get("mom", 0.0)
-            # إذا انعكس الزخم أو اختفت السيولة فجأة
             if (d > 0 and mom_val <= 0) or (d < 0 and mom_val >= 0) or ind_ctx.get("vr", 1) < 0.8:
                 return "MOMENTUM_DEATH"
-    # ---------------------------------------------------
 
     tgt = meta.get("target")
     if price and tgt and ret > 0.05 and (price - tgt) * d >= -0.02: return "TARGET_LEVEL"
@@ -1460,7 +1455,7 @@ def manage_one(oid, meta):
     mark = position_mark(meta, snaps)
     forced = "TIME_EXIT" if force_exit_time_reached() else ("NEWS_EXIT" if news_state() == "FLAT" else None)
     if forced:
-        exit_position(oid, meta, qty, forced, snaps, market=(mark is None))   # إصلاح: لا نترك المركز بلا خروج
+        exit_position(oid, meta, qty, forced, snaps, market=(mark is None))
         return
     if mark is None:
         log.warning("لا سعر حديث للمركز %s", oid)
@@ -1564,36 +1559,33 @@ def evaluate_and_enter():
     analog = analog_forecast(CTX.get("feat"))
     vs = vol_state(ind, chain)
     levels = collect_levels(price, ind, chain, scale)
-    sc = score_market(ind, chain, vs, regime, heavy_bias(), analog, levels)
+    heavy_val = heavy_bias()
+    sc = score_market(ind, chain, vs, regime, heavy_val, analog, levels)
     CTX["score"] = sc
     d, conv = sc["dir"], sc["conv"]
     why = (f"SPY {price:.2f} | {regime} | dir={d:+d} conv={conv:.0f} | VWAPσ={sc['z']:+.2f} "
-           f"| IV/RV={vs['iv_ratio']:.2f} | range={vs['range_used']:.2f} | "
+           f"| IV/RV={vs['iv_ratio']:.2f} | range={vs['range_used']:.2f} | heavy={heavy_val:+.2f} | "
            f"analog={'%.0f%%' % (analog['p_up'] * 100) if analog else 'n/a'} | parts={sc['parts']}")
     log.info(why)
     STATE["last_decision"] = why
     save_state()
+
+    need = CONV_MIN
+    is_pre_breakout = False
+
+    # [v115.1] صائد الانفجارات: قبل فحص d==0، وبعتبة واقعية (heavy_bias محصور بين -1 و+1)
+    if chain and ind.get("squeeze") and regime == "RANGE" and vs["iv_ratio"] < 1.15:
+        if heavy_val >= 0.5 and ind["vwap"] - price < ind["scale"]:
+            d = 1; need = 0; is_pre_breakout = True
+            log.info("🔥 SQUEEZE HUNTER: CALL قبل الانفجار")
+        elif heavy_val <= -0.5 and price - ind["vwap"] < ind["scale"]:
+            d = -1; need = 0; is_pre_breakout = True
+            log.info("🔥 SQUEEZE HUNTER: PUT قبل الانهيار")
+
     if d == 0 or not chain:
         return None
 
     mx0 = meta_features(sc, analog, None, vs, regime)
-    need = CONV_MIN + (0 if analog else 10)
-
-    # --- تعديل صائد الانفجارات (الهجوم الاستباقي بدون تكرار) ---
-    is_pre_breakout = False
-    heavy_val = heavy_bias()
-    if ind.get("squeeze") and regime == "RANGE" and vs["iv_ratio"] < 1.15:
-        if heavy_val >= 2.0 and ind["vwap"] - price < ind["scale"]:
-            d = 1
-            need = 20
-            is_pre_breakout = True
-            log.info("🔥 SQUEEZE HUNTER: تجهيز عقد CALL قبل الانفجار!")
-        elif heavy_val <= -2.0 and price - ind["vwap"] < ind["scale"]:
-            d = -1
-            need = 20
-            is_pre_breakout = True
-            log.info("🔥 SQUEEZE HUNTER: تجهيز عقد PUT قبل الانهيار!")
-    # ---------------------------------------------------------
 
     moves = [f * scale * 0.7 for f in analog["fwds"]] if analog else None
     best, best_score = None, -1e9
@@ -1613,7 +1605,7 @@ def evaluate_and_enter():
     p_meta = meta_predict(mx)
     reason = None
     if conv < need: reason = f"قناعة {conv:.0f} < {need}"
-    elif not best: reason = "لا استراتيجية بحافة EV كافية"
+    elif not best: reason = "لا عقد مناسب (سيولة/سبريد/EV)"
     elif STATE["meta_n"] >= META_MIN_N and p_meta < META_MIN_P: reason = f"النموذج الثاني يرفض (p={p_meta:.2f})"
     if not reason:
         try:
@@ -1629,7 +1621,7 @@ def evaluate_and_enter():
                     "inval": price - d * STOP_ATR_MULT * scale,
                     "target": levels["target_up"] if d > 0 else levels["target_dn"],
                     "conv": conv, "ev_text": f"{ev:.2f}" if ev is not None else "-",
-                    "pre_breakout": is_pre_breakout}  # تسجيل حالة الاستباق
+                    "pre_breakout": is_pre_breakout}
             if best["kind"] == "SINGLE":
                 meta["symbol"] = lg[0][0]["symbol"]
             else:
@@ -1648,8 +1640,7 @@ def evaluate_and_enter():
     return None
 
 
-
-# ========================= 20) TELEGRAM / REPORTS =========================
+# ========================= 20) NOTIFICATIONS / REPORTS =========================
 def telegram_send(msg):
     """بدون Telegram: تسجيل في الشاشة وفي ملف التنبيهات."""
     text = str(msg)
@@ -1707,28 +1698,8 @@ def status_message():
         return f"تعذر استخراج الحالة: {exc}"
 
 
-def handle_command(text, chat_id):
-    if str(chat_id) != TELEGRAM_CHAT_ID: return
-    cmd = str(text or "").strip().lower().split("@")[0]
-    if cmd in ("/start", "/help"):
-        telegram_send("/status الحالة\n/why سبب آخر قرار\n/stats إحصائيات\n/report تقرير اليوم\n"
-                      "/risk الحدود\n/halt إيقاف\n/resume استئناف")
-    elif cmd == "/status": telegram_send(status_message())
-    elif cmd == "/why": telegram_send(STATE.get("last_decision", "-"))
-    elif cmd == "/stats": telegram_send(stats_message())
-    elif cmd == "/report": telegram_send(stats_message(True))
-    elif cmd == "/risk":
-        telegram_send(f"Risk {RISK_BASE * 100:.0f}-{RISK_MAX * 100:.0f}% | DD {MAX_DAILY_DRAWDOWN * 100:.0f}% | "
-                      f"Trades {MAX_TRADES_PER_DAY} | Contracts {MAX_CONTRACTS} | Mode {STRATEGY_MODE} | PAPER")
-    elif cmd == "/halt":
-        halt_bot("طلب من Telegram."); telegram_send("⛔ إيقاف: لا دخول جديد.")
-    elif cmd == "/resume":
-        STATE.update(halted=False, halt_reason=None, halt_scope=None); save_state()
-        telegram_send("▶️ تم رفع الإيقاف.")
-
-
 def poll_telegram():
-    """إيقاف/استئناف عن طريق إنشاء ملف في مجلد البوت."""
+    """إيقاف/استئناف عن طريق إنشاء ملف HALT أو RESUME في مجلد البوت."""
     halt_file = BASE_DIR / "HALT"
     resume_file = BASE_DIR / "RESUME"
     try:
