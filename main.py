@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-صَفاء التحليل v115.1 | SPY 0-DTE | ADAPTIVE ENGINE | PAPER ONLY
+صَفاء التحليل v115.2 | SPY 0-DTE | ADAPTIVE ENGINE | PAPER ONLY
 - Conviction score + graded sizing     - Analog forecasting (kNN)
 - EV engine (edge vs option price)     - Meta-labeling (online logistic, advisory)
 - Thompson sampling over strategies    - Volatility engine (straddle vs realized)
 - Put-call parity + gamma walls        - Levels / ORB / heavy-weights
 - Smart exits (partial/BE/trail/time/reversal/level/invalidation)
-- Mid-price entry escalation (FIXED)   - Shadow mode + daily report
+- Mid-price entry escalation           - Shadow mode + daily report
+- [v115.2] بوابات منطقية + تشخيص تفصيلي لأسباب الرفض
 """
 import os, sys, json, time, uuid, math, re, logging, hashlib, random, shutil
 from pathlib import Path
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 # ========================= 1) CONFIG =========================
-VERSION = "115.1"
+VERSION = "115.2"
 UNDERLYING = "SPY"
 NY = ZoneInfo("America/New_York")
 UTC = timezone.utc
@@ -58,9 +59,10 @@ MAX_CONTRACTS = 3
 SINGLE_RISK_FRACTION = 0.60
 ADD_ON_MIN_RETURN = 0.25
 
-# [v115.1] بوابات أخف
-CONV_MIN = 50
-MIN_EV_RATIO = -0.05
+# [v115.2] بوابات منطقية
+DIR_THRESHOLD = 8             # كان 10 (حد |S| لتحديد الاتجاه)
+CONV_MIN = 45                 # كان 50
+MIN_EV_RATIO = -0.12          # كان -0.05
 META_MIN_N = 10 ** 9          # النموذج الثاني استشاري فقط
 META_MIN_P = 0.52
 
@@ -71,14 +73,15 @@ SHADOW_WIN_ATR = 0.25
 STRATEGY_MODE = "SINGLES"
 
 # --- Options selection
-TARGET_DELTA_MIN, TARGET_DELTA_MAX, TARGET_DELTA = 0.38, 0.68, 0.50
+TARGET_DELTA_MIN, TARGET_DELTA_MAX, TARGET_DELTA = 0.30, 0.72, 0.50   # [v115.2] أوسع
 SPREAD_DELTA_MIN, SPREAD_DELTA_MAX = 0.10, 0.70
-MAX_SPREAD_PERCENT = 0.25     # [v115.1] كان 0.15
+MAX_SPREAD_PERCENT = 0.30     # [v115.2] كان 0.25
+REQUIRE_QUOTE_SIZES = False   # [v115.2] الـ indicative feed غالباً أحجامه صفر
 MIN_OPTION_ASK, MAX_OPTION_ASK = 0.15, 9.00
 STRIKE_WINDOW = 15.0
 SPREAD_MIN_WIDTH, SPREAD_MAX_WIDTH = 1.0, 5.0
 SPREAD_MAX_DEBIT, SPREAD_MIN_CREDIT = 3.5, 0.12
-MAX_OPTION_QUOTE_AGE = 180    # [v115.1] كان 90
+MAX_OPTION_QUOTE_AGE = 300    # [v115.2] كان 180
 
 # --- Exits
 HARD_STOP = 0.45
@@ -101,7 +104,7 @@ DEAD_ZONE = (11 * 60 + 30, 13 * 60 + 30)
 SCAN_SECONDS = 10
 REQUEST_TIMEOUT = 15
 MAX_API_RETRIES = 3
-ENTRY_STEPS = [0.50, 0.80, 1.00]   # [v115.1] أسرع وأقرب للـ ask
+ENTRY_STEPS = [0.50, 0.80, 1.00]
 ENTRY_STEP_SECONDS = 10
 EXIT_ORDER_TIMEOUT = 20
 RECONCILE_INTERVAL = 30
@@ -109,7 +112,7 @@ RECONCILE_INTERVAL = 30
 # --- Indicators
 RSI_PERIOD = 14
 MIN_SESSION_BARS = 26
-SPY_MAX_BAR_AGE = 200         # [v115.1] كان 150
+SPY_MAX_BAR_AGE = 420         # [v115.2] كان 200 (IEX قد يتأخر/تغيب شموع)
 ANALOG_K = 150
 ANALOG_MIN_ROWS = 400
 HEAVY = ["AAPL", "MSFT", "NVDA", "AMZN"]
@@ -143,6 +146,11 @@ def make_id(p): return f"{p}-{uuid.uuid4().hex[:20]}"
 def clamp(x, lo, hi): return max(lo, min(hi, x))
 def sign(x): return 1 if x > 0 else -1 if x < 0 else 0
 def average(v): return sum(v) / len(v) if v else None
+
+
+def bump(d, key):
+    if d is not None:
+        d[key] = d.get(key, 0) + 1
 
 
 def safe_float(v, default=None):
@@ -296,7 +304,8 @@ def ensure_not_halted():
 
 def note_reject(reason):
     d = STATE.setdefault("day_rejects", {})
-    d[reason] = d.get(reason, 0) + 1
+    key = str(reason)[:120]
+    d[key] = d.get(key, 0) + 1
     log.info("[REJECT] %s", reason)
 
 
@@ -767,6 +776,11 @@ def build_chain(price):
             chain[t].append({"symbol": c["symbol"], "type": t, "strike": float(c["strike_price"]),
                              "expiration": c["expiration_date"], "quote": q, "greeks": extract_greeks(snap),
                              "oi": int(safe_float(c.get("open_interest"), 0) or 0)})
+    n_q = len(chain["call"]) + len(chain["put"])
+    n_d = sum(1 for t in ("call", "put") for l in chain[t] if l["greeks"].get("delta") is not None)
+    log.info("CHAIN | contracts=%s | with_fresh_quote=%s | with_delta=%s", len(syms), n_q, n_d)
+    if n_q == 0:
+        raise EntryBlocked(f"لا quotes حديثة (عقود={len(syms)}، feed={OPT_FEED})")
     by_k = {}
     for t in ("call", "put"):
         for l in chain[t]: by_k.setdefault(l["strike"], {})[t] = l
@@ -783,14 +797,23 @@ def build_chain(price):
     return chain
 
 
-def liquid_legs(chain, typ, dmin, dmax):
+def liquid_legs(chain, typ, dmin, dmax, diag=None):
     out = []
     for l in chain[typ]:
         q, d = l["quote"], l["greeks"].get("delta")
-        if d is None or not dmin <= abs(d) <= dmax: continue
-        if (typ == "call" and d <= 0) or (typ == "put" and d >= 0): continue
-        if q["bid"] <= 0 or q["bid_size"] <= 0 or q["ask_size"] <= 0: continue
-        if q["spread_percent"] > MAX_SPREAD_PERCENT: continue
+        if d is None:
+            bump(diag, "no_delta"); continue
+        if not dmin <= abs(d) <= dmax:
+            bump(diag, "delta_range"); continue
+        if (typ == "call" and d <= 0) or (typ == "put" and d >= 0):
+            bump(diag, "wrong_delta_sign"); continue
+        if q["bid"] <= 0:
+            bump(diag, "no_bid"); continue
+        # [v115.2] الأحجام اختيارية: الـ indicative feed غالباً يرجعها صفر
+        if REQUIRE_QUOTE_SIZES and (q["bid_size"] <= 0 or q["ask_size"] <= 0):
+            bump(diag, "no_size"); continue
+        if q["spread_percent"] > MAX_SPREAD_PERCENT:
+            bump(diag, "wide_spread"); continue
         out.append(l)
     return out
 
@@ -845,7 +868,7 @@ def score_market(ind, chain, vs, regime, heavy, analog, levels):
     if c["trend5"] > 0 and z < -1.0:
         c["trend5"] *= 0.5
 
-    # [v115.1] في الترند لا نقلب الإشارة عند التطرف (كان يعاكس الهبوط/الصعود القوي)
+    # في الترند لا نقلب الإشارة عند التطرف
     if regime == "TREND":
         c["vwap"] = clamp(z / 1.5, -1, 1)
     else:
@@ -882,21 +905,22 @@ def score_market(ind, chain, vs, regime, heavy, analog, levels):
         c["mr"] = clamp(-z / 2.0, -1, 1) if abs(z) >= 1.2 else 0.0
         w["mr"] = 14
     S = sum(w[k] * c[k] for k in c)
-    d = 1 if S >= 10 else -1 if S <= -10 else 0
+    # [v115.2] عتبة اتجاه أقل صرامة
+    d = 1 if S >= DIR_THRESHOLD else -1 if S <= -DIR_THRESHOLD else 0
     adj = 0.0
     pen = 0.0
-    trend_run = ind["er"] >= 0.30          # [v115.1]
+    trend_run = ind["er"] >= 0.30
     if d:
         room = levels["room_up"] if d > 0 else levels["room_dn"]
         adj = 10 * clamp((room - 0.7) / 1.0, -1, 1)
         if trend_run: adj = max(adj, -3.0)
+        else: adj = max(adj, -6.0)          # [v115.2] سقف للخصم من قرب المستويات
     near_hi = (ind["day_hi"] - p) < 0.3 * scale
     near_lo = (p - ind["day_lo"]) < 0.3 * scale
-    # [v115.1] لا عقوبة "قرب القمة/القاع" وقت الترند القوي
     if not trend_run and ((d > 0 and near_hi) or (d < 0 and near_lo)):
-        if vs["range_used"] > 1.8: pen += 14
-        elif vs["range_used"] > 1.3: pen += 8
-    if DEAD_ZONE[0] <= minutes_ny() <= DEAD_ZONE[1]: pen += 4
+        if vs["range_used"] > 1.8: pen += 10      # [v115.2] كان 14
+        elif vs["range_used"] > 1.3: pen += 5     # [v115.2] كان 8
+    if DEAD_ZONE[0] <= minutes_ny() <= DEAD_ZONE[1]: pen += 3   # [v115.2] كان 4
     conv = clamp(abs(S) + adj - pen, 0, 100)
     return {"S": S, "dir": d, "conv": conv, "parts": {k: round(w[k] * c[k], 1) for k in c},
             "adj": adj, "pen": pen, "z": z}
@@ -957,13 +981,17 @@ def candidate_ev(c, moves):
         v = sum(s * leg_change(l, m, SHADOW_HORIZON) for l, s in c["legs_signed"])
         v = clamp(v, c["clip_lo"], c["clip_hi"])
         pn.append(v)
-    friction = 0.6 * sum(l["quote"]["spread"] for l, _ in c["legs_signed"])
+    # [v115.2] احتكاك أقل تشدداً (كان 0.6)
+    friction = 0.5 * sum(l["quote"]["spread"] for l, _ in c["legs_signed"])
     return (sum(pn) / len(pn) - friction) / c["max_loss_ps"]
 
 
-def build_single(typ, chain, moves):
-    legs = [l for l in liquid_legs(chain, typ, TARGET_DELTA_MIN, TARGET_DELTA_MAX)
-            if MIN_OPTION_ASK <= l["quote"]["ask"] <= MAX_OPTION_ASK]
+def build_single(typ, chain, moves, diag=None):
+    liquid = liquid_legs(chain, typ, TARGET_DELTA_MIN, TARGET_DELTA_MAX, diag)
+    legs = []
+    for l in liquid:
+        if MIN_OPTION_ASK <= l["quote"]["ask"] <= MAX_OPTION_ASK: legs.append(l)
+        else: bump(diag, "ask_range")
     legs.sort(key=lambda l: abs(abs(l["greeks"]["delta"]) - TARGET_DELTA) + l["quote"]["spread_percent"])
     best = None
     for l in legs[:5]:
@@ -976,10 +1004,10 @@ def build_single(typ, chain, moves):
     return best
 
 
-def build_vertical(kind, chain, moves):
+def build_vertical(kind, chain, moves, diag=None):
     typ = "call" if kind in ("BULL_CALL_SPREAD", "BEAR_CALL_SPREAD") else "put"
     debit = kind in ("BULL_CALL_SPREAD", "BEAR_PUT_SPREAD")
-    legs = liquid_legs(chain, typ, SPREAD_DELTA_MIN, SPREAD_DELTA_MAX)
+    legs = liquid_legs(chain, typ, SPREAD_DELTA_MIN, SPREAD_DELTA_MAX, diag)
     pairs = []
     for a in legs:
         for b in legs:
@@ -1023,9 +1051,9 @@ def candidate_strategies(d, vs, regime):
     return []
 
 
-def build_candidate(strategy, chain, moves):
-    if strategy in ("CALL", "PUT"): return build_single(strategy.lower(), chain, moves)
-    return build_vertical(strategy, chain, moves)
+def build_candidate(strategy, chain, moves, diag=None):
+    if strategy in ("CALL", "PUT"): return build_single(strategy.lower(), chain, moves, diag)
+    return build_vertical(strategy, chain, moves, diag)
 
 
 # ========================= 14) SIZING =========================
@@ -1188,7 +1216,6 @@ def handle_entry_order(oid, meta):
                 save_state()
                 telegram_send(f"✅ تم الدخول\n{meta['strategy']} × {filled} @ {avg:.2f}\nPAPER")
             else:
-                # [v115.1] تصعيد السعر بدل التخلي: الخطوة التالية من ENTRY_STEPS
                 STATE["position_meta"].pop(oid, None)
                 save_state()
                 nxt = int(meta.get("entry_step", 0)) + 1
@@ -1563,7 +1590,7 @@ def evaluate_and_enter():
     sc = score_market(ind, chain, vs, regime, heavy_val, analog, levels)
     CTX["score"] = sc
     d, conv = sc["dir"], sc["conv"]
-    why = (f"SPY {price:.2f} | {regime} | dir={d:+d} conv={conv:.0f} | VWAPσ={sc['z']:+.2f} "
+    why = (f"SPY {price:.2f} | {regime} | S={sc['S']:+.1f} dir={d:+d} conv={conv:.0f} | VWAPσ={sc['z']:+.2f} "
            f"| IV/RV={vs['iv_ratio']:.2f} | range={vs['range_used']:.2f} | heavy={heavy_val:+.2f} | "
            f"analog={'%.0f%%' % (analog['p_up'] * 100) if analog else 'n/a'} | parts={sc['parts']}")
     log.info(why)
@@ -1573,7 +1600,7 @@ def evaluate_and_enter():
     need = CONV_MIN
     is_pre_breakout = False
 
-    # [v115.1] صائد الانفجارات: قبل فحص d==0، وبعتبة واقعية (heavy_bias محصور بين -1 و+1)
+    # صائد الانفجارات
     if chain and ind.get("squeeze") and regime == "RANGE" and vs["iv_ratio"] < 1.15:
         if heavy_val >= 0.5 and ind["vwap"] - price < ind["scale"]:
             d = 1; need = 0; is_pre_breakout = True
@@ -1582,21 +1609,32 @@ def evaluate_and_enter():
             d = -1; need = 0; is_pre_breakout = True
             log.info("🔥 SQUEEZE HUNTER: PUT قبل الانهيار")
 
-    if d == 0 or not chain:
+    # [v115.2] أسباب الرفض صارت مسجّلة بدل الخروج الصامت
+    if d == 0:
+        reason = f"اتجاه محايد (|S|={abs(sc['S']):.1f} < {DIR_THRESHOLD})"
+        note_reject(reason)
+        STATE["last_decision"] += f"\n→ مرفوض: {reason}"
+        return None
+    if not chain:
+        STATE["last_decision"] += "\n→ مرفوض: لا سلسلة خيارات"
         return None
 
     mx0 = meta_features(sc, analog, None, vs, regime)
 
     moves = [f * scale * 0.7 for f in analog["fwds"]] if analog else None
     best, best_score = None, -1e9
+    diag = {}
+    ev_seen = []
     for strat in candidate_strategies(d, vs, regime):
         try:
-            c = build_candidate(strat, chain, moves)
+            c = build_candidate(strat, chain, moves, diag)
         except Exception:
             log.exception("candidate %s", strat); continue
         if not c: continue
         ev = c["ev"]
-        if analog and (ev is None or ev < MIN_EV_RATIO): continue
+        ev_seen.append(ev)
+        if analog and (ev is None or ev < MIN_EV_RATIO):
+            bump(diag, "ev_low"); continue
         s = (ev if ev is not None else 0.01) * (0.6 + ts_draw(strat))
         if s > best_score: best, best_score = c, s
     pick = best["strategy"] if best else None
@@ -1604,9 +1642,14 @@ def evaluate_and_enter():
     mx = meta_features(sc, analog, ev, vs, regime) if best else mx0
     p_meta = meta_predict(mx)
     reason = None
-    if conv < need: reason = f"قناعة {conv:.0f} < {need}"
-    elif not best: reason = "لا عقد مناسب (سيولة/سبريد/EV)"
-    elif STATE["meta_n"] >= META_MIN_N and p_meta < META_MIN_P: reason = f"النموذج الثاني يرفض (p={p_meta:.2f})"
+    if conv < need:
+        reason = f"قناعة {conv:.0f} < {need}"
+    elif not best:
+        evs = [e for e in ev_seen if e is not None]
+        ev_txt = f" | أفضل EV={max(evs):.3f}" if evs else ""
+        reason = f"لا عقد مناسب | تشخيص={diag}{ev_txt}"
+    elif STATE["meta_n"] >= META_MIN_N and p_meta < META_MIN_P:
+        reason = f"النموذج الثاني يرفض (p={p_meta:.2f})"
     if not reason:
         try:
             validate_entry(d)
@@ -1678,7 +1721,7 @@ def stats_message(today_only=False):
         lines.append("حسب الساعة: " + " | ".join(f"{k}h {w / n * 100:.0f}% ({n})" for k, (w, n) in sorted(bh.items())))
     lines.append(f"عينات النموذج الثاني: {STATE['meta_n']}")
     if STATE.get("day_rejects"):
-        top = sorted(STATE["day_rejects"].items(), key=lambda x: -x[1])[:5]
+        top = sorted(STATE["day_rejects"].items(), key=lambda x: -x[1])[:8]
         lines.append("أكثر أسباب الرفض: " + " | ".join(f"{k} ({v})" for k, v in top))
     return "\n".join(lines)
 
@@ -1739,6 +1782,7 @@ def run_one_cycle():
             build_context()
         except MarketDataUnavailable as exc:
             log.warning("MARKET DATA: %s", exc)
+            note_reject(f"بيانات السوق: {exc}")      # [v115.2] صار يُسجَّل كرفض
         if not STATE.get("halted"): check_daily_risk()
         process_orders()
         manage_positions()
