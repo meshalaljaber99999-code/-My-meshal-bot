@@ -164,7 +164,10 @@ def safe_float(v, default=None):
 def parse_ts(value):
     if not value: return None
     try:
-        p = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        s = str(value).replace("Z", "+00:00")
+        s = re.sub(r"\.\d+", lambda m: m.group(0)[:7].ljust(7, "0"), s, count=1)
+        p = datetime.fromisoformat(s)
+
         if p.tzinfo is None: p = p.replace(tzinfo=UTC)
         return p.astimezone(UTC)
     except Exception:
