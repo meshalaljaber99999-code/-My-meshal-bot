@@ -820,6 +820,41 @@ def liquid_legs(chain, typ, dmin, dmax, diag=None):
         out.append(l)
     return out
 
+_build_chain_raw = build_chain
+
+
+def build_chain(price):
+    chain = _build_chain_raw(price)
+    S = chain.get("parity") or price
+    T = max(1, 960 - minutes_ny()) / 525600
+    N = lambda x: 0.5 * (1 + math.erf(x / math.sqrt(2)))
+    filled = 0
+    for typ in ("call", "put"):
+        for leg in chain[typ]:
+            if leg["greeks"].get("delta") is not None:
+                continue
+            K, mid = leg["strike"], leg["quote"]["mid"]
+            lo, hi = 0.01, 5.0
+            for _ in range(50):
+                v = (lo + hi) / 2
+                d1 = (math.log(S / K) + 0.5 * v * v * T) / (v * math.sqrt(T))
+                call = S * N(d1) - K * N(d1 - v * math.sqrt(T))
+                value = call if typ == "call" else call - S + K
+                if value > mid:
+                    hi = v
+                else:
+                    lo = v
+            if abs(value - mid) > 0.02:
+                continue
+            pdf = math.exp(-d1 * d1 / 2) / math.sqrt(2 * math.pi)
+            leg["greeks"] = {
+                "delta": N(d1) if typ == "call" else N(d1) - 1,
+                "gamma": pdf / (S * v * math.sqrt(T)),
+                "theta": -S * pdf * v / (2 * math.sqrt(T)) * 390 / 525600,
+                "vega": None}
+            filled += 1
+    log.info("GREEKS COMPUTED | %s", filled)
+    return chain
 
 # ========================= 11) VOLATILITY / LEVELS / CONVICTION =========================
 def vol_state(ind, chain):
