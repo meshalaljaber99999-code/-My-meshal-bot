@@ -1825,7 +1825,10 @@ def run_one_cycle():
         process_orders()
         manage_positions()
         resolve_shadow()
-        if STATE.get("halted"): return
+        if STATE.get("halted"):
+        if int(time.time()) % 300 < SCAN_SECONDS:
+        log.warning("⛔ متوقف: %s (%s)", STATE.get("halt_reason"), STATE.get("halt_scope"))
+            return
         if not periodic_reconcile(): return
         if force_exit_time_reached() or not entry_time_allowed(): return
         if CTX.get("ts", 0) < time.time() - SPY_MAX_BAR_AGE: return
@@ -1859,6 +1862,9 @@ def main():
     acquire_instance_lock()
     startup_checks()
     initialize_storage()
+    log.warning("الحالة: halted=%s | السبب=%s | النوع=%s | المجلد=%s",
+    STATE.get("halted"), STATE.get("halt_reason"),
+    STATE.get("halt_scope"), BASE_DIR.resolve())
     ensure_analog()
     reconcile()
     telegram_send(f"💎 صَفاء التحليل v{VERSION} بدأ.\nAdaptive Engine | PAPER ONLY")
