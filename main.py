@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-صَفاء التحليل v115.2 | SPY 0-DTE | ADAPTIVE ENGINE | PAPER ONLY
+صَفاء التحليل v115.3 | SPY 0-DTE | ADAPTIVE ENGINE | PAPER ONLY
 - Conviction score + graded sizing     - Analog forecasting (kNN)
 - EV engine (edge vs option price)     - Meta-labeling (online logistic, advisory)
 - Thompson sampling over strategies    - Volatility engine (straddle vs realized)
@@ -8,6 +8,8 @@
 - Smart exits (partial/BE/trail/time/reversal/level/invalidation)
 - Mid-price entry escalation           - Shadow mode + daily report
 - [v115.2] بوابات منطقية + تشخيص تفصيلي لأسباب الرفض
+- [v115.3] 10 صفقات/يوم + تهدئة بعد الخسارة + نصف حجم بعد خسارة
+           + قناعة أعلى آخر اليوم + عقوبة IV المرتفع + سجلات بلا صمت
 """
 import os, sys, json, time, uuid, math, re, logging, hashlib, random, shutil
 from pathlib import Path
@@ -16,7 +18,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 # ========================= 1) CONFIG =========================
-VERSION = "115.2"
+VERSION = "115.3"
 UNDERLYING = "SPY"
 NY = ZoneInfo("America/New_York")
 UTC = timezone.utc
@@ -52,19 +54,26 @@ RISK_MAX = 0.01
 MAX_DAILY_DRAWDOWN = 0.02
 MAX_PREMIUM_FRACTION = 0.02
 MAX_OPEN_POSITIONS = 1
-MAX_TRADES_PER_DAY = 3
-MAX_CONSECUTIVE_LOSSES = 2
+MAX_TRADES_PER_DAY = 10          # [v115.3] كان 3
+MAX_CONSECUTIVE_LOSSES = 3       # [v115.3] كان 2
 MAX_CONTRACTS = 3
+LOSS_COOLDOWN_SEC = 600          # [v115.3] تهدئة 10 دقائق بعد أي خسارة
 
 SINGLE_RISK_FRACTION = 0.60
 ADD_ON_MIN_RETURN = 0.25
 
 # [v115.2] بوابات منطقية
-DIR_THRESHOLD = 8             # كان 10 (حد |S| لتحديد الاتجاه)
-CONV_MIN = 45                 # كان 50
-MIN_EV_RATIO = -0.12          # كان -0.05
+DIR_THRESHOLD = 8
+CONV_MIN = 45
+MIN_EV_RATIO = -0.12
 META_MIN_N = 10 ** 9          # النموذج الثاني استشاري فقط
 META_MIN_P = 0.52
+
+# [v115.3] ذكاء إضافي
+LATE_CONV_BONUS = 5              # قناعة إضافية مطلوبة بعد 13:30 (تآكل الوقت أسرع)
+IV_EXPENSIVE = 1.6               # الخيارات غالية مقارنة بالحركة الفعلية
+IV_PENALTY = 4
+SQUEEZE_CONV_MIN = 30            # كان 0
 
 SHADOW_MIN_SCORE = 40
 SHADOW_HORIZON = 15
@@ -73,15 +82,15 @@ SHADOW_WIN_ATR = 0.25
 STRATEGY_MODE = "SINGLES"
 
 # --- Options selection
-TARGET_DELTA_MIN, TARGET_DELTA_MAX, TARGET_DELTA = 0.30, 0.72, 0.50   # [v115.2] أوسع
+TARGET_DELTA_MIN, TARGET_DELTA_MAX, TARGET_DELTA = 0.30, 0.72, 0.50
 SPREAD_DELTA_MIN, SPREAD_DELTA_MAX = 0.10, 0.70
-MAX_SPREAD_PERCENT = 0.30     # [v115.2] كان 0.25
-REQUIRE_QUOTE_SIZES = False   # [v115.2] الـ indicative feed غالباً أحجامه صفر
+MAX_SPREAD_PERCENT = 0.30
+REQUIRE_QUOTE_SIZES = False
 MIN_OPTION_ASK, MAX_OPTION_ASK = 0.15, 9.00
 STRIKE_WINDOW = 15.0
 SPREAD_MIN_WIDTH, SPREAD_MAX_WIDTH = 1.0, 5.0
 SPREAD_MAX_DEBIT, SPREAD_MIN_CREDIT = 3.5, 0.12
-MAX_OPTION_QUOTE_AGE = 300    # [v115.2] كان 180
+MAX_OPTION_QUOTE_AGE = 300
 
 # --- Exits
 HARD_STOP = 0.45
@@ -112,7 +121,7 @@ RECONCILE_INTERVAL = 30
 # --- Indicators
 RSI_PERIOD = 14
 MIN_SESSION_BARS = 26
-SPY_MAX_BAR_AGE = 420         # [v115.2] كان 200 (IEX قد يتأخر/تغيب شموع)
+SPY_MAX_BAR_AGE = 420
 ANALOG_K = 150
 ANALOG_MIN_ROWS = 400
 HEAVY = ["AAPL", "MSFT", "NVDA", "AMZN"]
@@ -120,6 +129,7 @@ FEED = os.getenv("ALPACA_STOCK_FEED", "iex").lower().strip()
 OPT_FEED = os.getenv("ALPACA_OPTIONS_FEED", "indicative")
 
 NEWS_EVENTS_RAW = os.getenv("NEWS_EVENTS_NY", "")
+RESET_HALT_ON_START = os.getenv("RESET_HALT_ON_START", "false").lower() == "true"
 
 # ========================= 2) LOGGING / EXCEPTIONS =========================
 logging.basicConfig(
@@ -146,6 +156,17 @@ def make_id(p): return f"{p}-{uuid.uuid4().hex[:20]}"
 def clamp(x, lo, hi): return max(lo, min(hi, x))
 def sign(x): return 1 if x > 0 else -1 if x < 0 else 0
 def average(v): return sum(v) / len(v) if v else None
+
+
+_THROTTLE = {}
+
+
+def log_throttled(key, every, msg):
+    """[v115.3] يكتب الرسالة مرة كل `every` ثانية بدل الصمت التام."""
+    now = time.time()
+    if now - _THROTTLE.get(key, 0) >= every:
+        _THROTTLE[key] = now
+        log.warning(msg)
 
 
 def bump(d, key):
@@ -265,7 +286,7 @@ def default_state():
             "trades_today": 0, "consecutive_losses": 0, "last_candle_id": None,
             "last_reconciliation": None, "telegram_offset": None, "position_meta": {},
             "meta_w": [0.0] * 8, "meta_n": 0, "ts": {}, "last_decision": "لا قرار بعد.",
-            "report_day": None, "day_rejects": {}}
+            "report_day": None, "day_rejects": {}, "last_loss_at": None}
 
 
 def default_ledger():
@@ -410,7 +431,7 @@ def refresh_daily_baseline():
         STATE["position_meta"] = {}
     eq = get_equity()
     STATE.update({"trading_day": day, "starting_equity": eq, "daily_pnl": 0.0, "trades_today": 0,
-                  "consecutive_losses": 0, "day_rejects": {}})
+                  "consecutive_losses": 0, "day_rejects": {}, "last_loss_at": None})
     if STATE.get("halted") and STATE.get("halt_scope") == "DAY":
         STATE["halted"] = False; STATE["halt_reason"] = None; STATE["halt_scope"] = None
     save_state()
@@ -812,7 +833,6 @@ def liquid_legs(chain, typ, dmin, dmax, diag=None):
             bump(diag, "wrong_delta_sign"); continue
         if q["bid"] <= 0:
             bump(diag, "no_bid"); continue
-        # [v115.2] الأحجام اختيارية: الـ indicative feed غالباً يرجعها صفر
         if REQUIRE_QUOTE_SIZES and (q["bid_size"] <= 0 or q["ask_size"] <= 0):
             bump(diag, "no_size"); continue
         if q["spread_percent"] > MAX_SPREAD_PERCENT:
@@ -906,7 +926,6 @@ def score_market(ind, chain, vs, regime, heavy, analog, levels):
     if c["trend5"] > 0 and z < -1.0:
         c["trend5"] *= 0.5
 
-    # في الترند لا نقلب الإشارة عند التطرف
     if regime == "TREND":
         c["vwap"] = clamp(z / 1.5, -1, 1)
     else:
@@ -943,7 +962,6 @@ def score_market(ind, chain, vs, regime, heavy, analog, levels):
         c["mr"] = clamp(-z / 2.0, -1, 1) if abs(z) >= 1.2 else 0.0
         w["mr"] = 14
     S = sum(w[k] * c[k] for k in c)
-    # [v115.2] عتبة اتجاه أقل صرامة
     d = 1 if S >= DIR_THRESHOLD else -1 if S <= -DIR_THRESHOLD else 0
     adj = 0.0
     pen = 0.0
@@ -952,13 +970,15 @@ def score_market(ind, chain, vs, regime, heavy, analog, levels):
         room = levels["room_up"] if d > 0 else levels["room_dn"]
         adj = 10 * clamp((room - 0.7) / 1.0, -1, 1)
         if trend_run: adj = max(adj, -3.0)
-        else: adj = max(adj, -6.0)          # [v115.2] سقف للخصم من قرب المستويات
+        else: adj = max(adj, -6.0)
     near_hi = (ind["day_hi"] - p) < 0.3 * scale
     near_lo = (p - ind["day_lo"]) < 0.3 * scale
     if not trend_run and ((d > 0 and near_hi) or (d < 0 and near_lo)):
-        if vs["range_used"] > 1.8: pen += 10      # [v115.2] كان 14
-        elif vs["range_used"] > 1.3: pen += 5     # [v115.2] كان 8
-    if DEAD_ZONE[0] <= minutes_ny() <= DEAD_ZONE[1]: pen += 3   # [v115.2] كان 4
+        if vs["range_used"] > 1.8: pen += 10
+        elif vs["range_used"] > 1.3: pen += 5
+    if DEAD_ZONE[0] <= minutes_ny() <= DEAD_ZONE[1]: pen += 3
+    # [v115.3] الخيارات غالية مقارنة بالحركة الفعلية: شراء Call/Put أقل جدوى
+    if vs["iv_ratio"] > IV_EXPENSIVE: pen += IV_PENALTY
     conv = clamp(abs(S) + adj - pen, 0, 100)
     return {"S": S, "dir": d, "conv": conv, "parts": {k: round(w[k] * c[k], 1) for k in c},
             "adj": adj, "pen": pen, "z": z}
@@ -1019,7 +1039,6 @@ def candidate_ev(c, moves):
         v = sum(s * leg_change(l, m, SHADOW_HORIZON) for l, s in c["legs_signed"])
         v = clamp(v, c["clip_lo"], c["clip_hi"])
         pn.append(v)
-    # [v115.2] احتكاك أقل تشدداً (كان 0.6)
     friction = 0.5 * sum(l["quote"]["spread"] for l, _ in c["legs_signed"])
     return (sum(pn) / len(pn) - friction) / c["max_loss_ps"]
 
@@ -1108,7 +1127,11 @@ def size_position(c, equity, conv, meta_mult):
     q = min(math.floor(equity * frac / (c["max_loss_ps"] * 100)),
             math.floor(equity * MAX_PREMIUM_FRACTION / (c["cost_ps"] * 100)),
             math.floor(get_buying_power() / (c["cost_ps"] * 100)), MAX_CONTRACTS)
-    return max(0, int(q))
+    q = max(0, int(q))
+    # [v115.3] نصف الحجم بعد خسارة حتى يعود الربح
+    if q >= 2 and STATE.get("consecutive_losses", 0) >= 1:
+        q = max(1, q // 2)
+    return q
 
 
 # ========================= 15) ORDERS =========================
@@ -1352,6 +1375,8 @@ def handle_exit_order(oid, meta):
         if meta["entry_filled"] <= 0:
             total = meta.get("realized_pnl", 0.0)
             STATE["consecutive_losses"] = STATE["consecutive_losses"] + 1 if total < 0 else 0
+            if total < 0:
+                STATE["last_loss_at"] = utc_iso()      # [v115.3] بداية فترة التهدئة
             ts_update(meta["strategy"], total > 0)
             LEDGER["closed_trades"].append({"order": oid, "strategy": meta["strategy"], "pnl": total,
                                             "reason": reason, "closed_at": utc_iso()})
@@ -1611,6 +1636,12 @@ def validate_entry(d):
             raise EntryBlocked("لا إضافة: المركز الحالي لم يثبت.")
     if STATE["trades_today"] >= MAX_TRADES_PER_DAY: raise EntryBlocked("حد صفقات اليوم.")
     if STATE["consecutive_losses"] >= MAX_CONSECUTIVE_LOSSES: raise EntryBlocked("خسائر متتالية.")
+    # [v115.3] تهدئة بعد الخسارة: لا صفقة انتقامية
+    last_loss = STATE.get("last_loss_at")
+    if last_loss:
+        left = LOSS_COOLDOWN_SEC - seconds_since(last_loss)
+        if left > 0:
+            raise EntryBlocked(f"تهدئة بعد خسارة ({int(left)} ثانية متبقية)")
 
 
 def evaluate_and_enter():
@@ -1636,18 +1667,20 @@ def evaluate_and_enter():
     save_state()
 
     need = CONV_MIN
+    # [v115.3] بعد 13:30 تآكل الوقت أقوى: نطلب قناعة أعلى
+    if minutes_ny() >= 13 * 60 + 30:
+        need += LATE_CONV_BONUS
     is_pre_breakout = False
 
     # صائد الانفجارات
     if chain and ind.get("squeeze") and regime == "RANGE" and vs["iv_ratio"] < 1.15:
         if heavy_val >= 0.5 and ind["vwap"] - price < ind["scale"]:
-            d = 1; need = 0; is_pre_breakout = True
+            d = 1; need = SQUEEZE_CONV_MIN; is_pre_breakout = True
             log.info("🔥 SQUEEZE HUNTER: CALL قبل الانفجار")
         elif heavy_val <= -0.5 and price - ind["vwap"] < ind["scale"]:
-            d = -1; need = 0; is_pre_breakout = True
+            d = -1; need = SQUEEZE_CONV_MIN; is_pre_breakout = True
             log.info("🔥 SQUEEZE HUNTER: PUT قبل الانهيار")
 
-    # [v115.2] أسباب الرفض صارت مسجّلة بدل الخروج الصامت
     if d == 0:
         reason = f"اتجاه محايد (|S|={abs(sc['S']):.1f} < {DIR_THRESHOLD})"
         note_reject(reason)
@@ -1814,20 +1847,26 @@ def run_one_cycle():
         poll_telegram()
         refresh_daily_baseline()
         maybe_daily_report()
-        if not market_open(): return
+        if not market_open():
+            log_throttled("closed", 1800, "السوق مغلق — بانتظار الافتتاح.")
+            return
         ensure_analog()
-        try:
-            build_context()
-        except MarketDataUnavailable as exc:
-            log.warning("MARKET DATA: %s", exc)
-            note_reject(f"بيانات السوق: {exc}")      # [v115.2] صار يُسجَّل كرفض
+        # [v115.3] لا نبني السياق قبل اكتمال شموع الافتتاح (لا رسائل "جلسة قصيرة")
+        if minutes_ny() >= 570 + MIN_SESSION_BARS + 1:
+            try:
+                build_context()
+            except MarketDataUnavailable as exc:
+                log.warning("MARKET DATA: %s", exc)
+                note_reject(f"بيانات السوق: {exc}")
+        else:
+            log_throttled("warmup", 300, "تجميع شموع الافتتاح قبل بدء التحليل...")
         if not STATE.get("halted"): check_daily_risk()
         process_orders()
         manage_positions()
         resolve_shadow()
         if STATE.get("halted"):
-        if int(time.time()) % 300 < SCAN_SECONDS:
-        log.warning("⛔ متوقف: %s (%s)", STATE.get("halt_reason"), STATE.get("halt_scope"))
+            log_throttled("halted", 300,
+                          f"⛔ متوقف: {STATE.get('halt_reason')} ({STATE.get('halt_scope')})")
             return
         if not periodic_reconcile(): return
         if force_exit_time_reached() or not entry_time_allowed(): return
@@ -1862,9 +1901,13 @@ def main():
     acquire_instance_lock()
     startup_checks()
     initialize_storage()
-    log.warning("الحالة: halted=%s | السبب=%s | النوع=%s | المجلد=%s",
-    STATE.get("halted"), STATE.get("halt_reason"),
-    STATE.get("halt_scope"), BASE_DIR.resolve())
+    log.warning("الحالة: halted=%s | السبب=%s | النوع=%s | صفقات اليوم=%s | خسائر متتالية=%s | المجلد=%s",
+                STATE.get("halted"), STATE.get("halt_reason"), STATE.get("halt_scope"),
+                STATE.get("trades_today"), STATE.get("consecutive_losses"), BASE_DIR.resolve())
+    if RESET_HALT_ON_START and STATE.get("halted"):
+        STATE.update(halted=False, halt_reason=None, halt_scope=None)
+        save_state()
+        log.warning("تم رفع الإيقاف عند البدء (RESET_HALT_ON_START). سيُعاد فحص المراكز الآن.")
     ensure_analog()
     reconcile()
     telegram_send(f"💎 صَفاء التحليل v{VERSION} بدأ.\nAdaptive Engine | PAPER ONLY")
