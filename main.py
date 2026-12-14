@@ -1,15 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-صَفاء التحليل v115.3 | SPY 0-DTE | ADAPTIVE ENGINE | PAPER ONLY
+صَفاء التحليل v115.4 | SPY 0-DTE | ADAPTIVE ENGINE | PAPER ONLY
 - Conviction score + graded sizing     - Analog forecasting (kNN)
 - EV engine (edge vs option price)     - Meta-labeling (online logistic, advisory)
 - Thompson sampling over strategies    - Volatility engine (straddle vs realized)
 - Put-call parity + gamma walls        - Levels / ORB / heavy-weights
 - Smart exits (partial/BE/trail/time/reversal/level/invalidation)
 - Mid-price entry escalation           - Shadow mode + daily report
-- [v115.2] بوابات منطقية + تشخيص تفصيلي لأسباب الرفض
-- [v115.3] 10 صفقات/يوم + تهدئة بعد الخسارة + نصف حجم بعد خسارة
-           + قناعة أعلى آخر اليوم + عقوبة IV المرتفع + سجلات بلا صمت
+- [v115.4] إصلاح بوابة الانفجارات + تشديد EV والسبريد + تحسين وقف الخسارة وحفظ القرار
 """
 import os, sys, json, time, uuid, math, re, logging, hashlib, random, shutil
 from pathlib import Path
@@ -18,7 +16,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 # ========================= 1) CONFIG =========================
-VERSION = "115.3"
+VERSION = "115.4"
 UNDERLYING = "SPY"
 NY = ZoneInfo("America/New_York")
 UTC = timezone.utc
@@ -52,28 +50,28 @@ if STRATEGY_MODE not in ("AUTO", "SINGLES") and STRATEGY_MODE not in ALL_STRATEG
 RISK_BASE = 0.005
 RISK_MAX = 0.01
 MAX_DAILY_DRAWDOWN = 0.02
-MAX_PREMIUM_FRACTION = 0.02
+MAX_PREMIUM_FRACTION = 0.015
 MAX_OPEN_POSITIONS = 1
-MAX_TRADES_PER_DAY = 10          # [v115.3] كان 3
-MAX_CONSECUTIVE_LOSSES = 3       # [v115.3] كان 2
+MAX_TRADES_PER_DAY = 6           # [v115.4] تقليل الإفراط في التداول على 0-DTE
+MAX_CONSECUTIVE_LOSSES = 3
 MAX_CONTRACTS = 3
-LOSS_COOLDOWN_SEC = 600          # [v115.3] تهدئة 10 دقائق بعد أي خسارة
+LOSS_COOLDOWN_SEC = 900          # [v115.4] تهدئة 15 دقيقة بعد أي خسارة
 
 SINGLE_RISK_FRACTION = 0.60
 ADD_ON_MIN_RETURN = 0.25
 
-# [v115.2] بوابات منطقية
-DIR_THRESHOLD = 8
-CONV_MIN = 45
-MIN_EV_RATIO = -0.12
-META_MIN_N = 10 ** 9          # النموذج الثاني استشاري فقط
+# [v115.4] بوابات منطقية أكثر انضباطاً
+DIR_THRESHOLD = 10
+CONV_MIN = 48
+MIN_EV_RATIO = 0.02              # [v115.4] اشتراط EV إيجابي عند توفر المحاكاة
+META_MIN_N = 10 ** 9             # النموذج الثاني استشاري فقط
 META_MIN_P = 0.52
 
-# [v115.3] ذكاء إضافي
-LATE_CONV_BONUS = 5              # قناعة إضافية مطلوبة بعد 13:30 (تآكل الوقت أسرع)
-IV_EXPENSIVE = 1.6               # الخيارات غالية مقارنة بالحركة الفعلية
-IV_PENALTY = 4
-SQUEEZE_CONV_MIN = 30            # كان 0
+# [v115.4] ذكاء إضافي
+LATE_CONV_BONUS = 6              # قناعة إضافية مطلوبة بعد 13:30 (تآكل الوقت أسرع)
+IV_EXPENSIVE = 1.55              # الخيارات غالية مقارنة بالحركة الفعلية
+IV_PENALTY = 5
+SQUEEZE_CONV_MIN = 42           # [v115.4] رفع الحد الأدنى لصائد الانفجارات
 
 SHADOW_MIN_SCORE = 40
 SHADOW_HORIZON = 15
@@ -82,23 +80,23 @@ SHADOW_WIN_ATR = 0.25
 STRATEGY_MODE = "SINGLES"
 
 # --- Options selection
-TARGET_DELTA_MIN, TARGET_DELTA_MAX, TARGET_DELTA = 0.30, 0.72, 0.50
+TARGET_DELTA_MIN, TARGET_DELTA_MAX, TARGET_DELTA = 0.35, 0.68, 0.50
 SPREAD_DELTA_MIN, SPREAD_DELTA_MAX = 0.10, 0.70
-MAX_SPREAD_PERCENT = 0.30
+MAX_SPREAD_PERCENT = 0.15        # [v115.4] منع العقود ذات السبريد الواسع جداً
 REQUIRE_QUOTE_SIZES = False
-MIN_OPTION_ASK, MAX_OPTION_ASK = 0.15, 9.00
-STRIKE_WINDOW = 15.0
+MIN_OPTION_ASK, MAX_OPTION_ASK = 0.20, 8.50
+STRIKE_WINDOW = 12.0
 SPREAD_MIN_WIDTH, SPREAD_MAX_WIDTH = 1.0, 5.0
 SPREAD_MAX_DEBIT, SPREAD_MIN_CREDIT = 3.5, 0.12
-MAX_OPTION_QUOTE_AGE = 300
+MAX_OPTION_QUOTE_AGE = 180
 
 # --- Exits
-HARD_STOP = 0.45
-STOP_ATR_MULT = 0.9
-BREAKEVEN_AFTER = 0.20
+HARD_STOP = 0.30                 # [v115.4] وقف خسارة أضبط لـ 0-DTE بدل 45%
+STOP_ATR_MULT = 0.85
+BREAKEVEN_AFTER = 0.25
 PARTIAL_AT = 0.30
-TP_FULL = 0.90
-TRAIL_ACTIVATE = 0.40
+TP_FULL = 0.85
+TRAIL_ACTIVATE = 0.35
 TIME_STOP_SEC = 900
 REVERSAL_CONV = 55
 
@@ -113,9 +111,9 @@ DEAD_ZONE = (11 * 60 + 30, 13 * 60 + 30)
 SCAN_SECONDS = 10
 REQUEST_TIMEOUT = 15
 MAX_API_RETRIES = 3
-ENTRY_STEPS = [0.50, 0.80, 1.00]
+ENTRY_STEPS = [0.35, 0.60, 0.80] # [v115.4] تجنب دفع 100% من الـ Ask مباشرة
 ENTRY_STEP_SECONDS = 10
-EXIT_ORDER_TIMEOUT = 20
+EXIT_ORDER_TIMEOUT = 15
 RECONCILE_INTERVAL = 30
 
 # --- Indicators
@@ -162,7 +160,6 @@ _THROTTLE = {}
 
 
 def log_throttled(key, every, msg):
-    """[v115.3] يكتب الرسالة مرة كل `every` ثانية بدل الصمت التام."""
     now = time.time()
     if now - _THROTTLE.get(key, 0) >= every:
         _THROTTLE[key] = now
@@ -188,7 +185,6 @@ def parse_ts(value):
         s = str(value).replace("Z", "+00:00")
         s = re.sub(r"\.\d+", lambda m: m.group(0)[:7].ljust(7, "0"), s, count=1)
         p = datetime.fromisoformat(s)
-
         if p.tzinfo is None: p = p.replace(tzinfo=UTC)
         return p.astimezone(UTC)
     except Exception:
@@ -786,7 +782,7 @@ def get_contracts(opt_type, price):
     return out
 
 
-def build_chain(price):
+def _build_chain_raw(price):
     raw = {"call": get_contracts("call", price), "put": get_contracts("put", price)}
     syms = [c["symbol"] for t in raw for c in raw[t]]
     if not syms: raise EntryBlocked("لا عقود 0DTE متاحة.")
@@ -840,41 +836,55 @@ def liquid_legs(chain, typ, dmin, dmax, diag=None):
         out.append(l)
     return out
 
-_build_chain_raw = build_chain
-
 
 def build_chain(price):
     chain = _build_chain_raw(price)
     S = chain.get("parity") or price
-    T = max(1, 960 - minutes_ny()) / 525600
-    N = lambda x: 0.5 * (1 + math.erf(x / math.sqrt(2)))
+    rem_min = max(15, 960 - minutes_ny())
+    T = rem_min / 525600.0
+    sqrtT = math.sqrt(T)
+    N = lambda x: 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
     filled = 0
     for typ in ("call", "put"):
         for leg in chain[typ]:
             if leg["greeks"].get("delta") is not None:
                 continue
             K, mid = leg["strike"], leg["quote"]["mid"]
-            lo, hi = 0.01, 5.0
-            for _ in range(50):
-                v = (lo + hi) / 2
-                d1 = (math.log(S / K) + 0.5 * v * v * T) / (v * math.sqrt(T))
-                call = S * N(d1) - K * N(d1 - v * math.sqrt(T))
-                value = call if typ == "call" else call - S + K
+            lo, hi = 0.05, 3.0
+            d1 = 0.0
+            v = 0.25
+            value = mid
+            for _ in range(45):
+                v = 0.5 * (lo + hi)
+                denom = v * sqrtT
+                if denom <= 1e-9:
+                    break
+                d1 = (math.log(max(S, 1e-6) / max(K, 1e-6)) + 0.5 * v * v * T) / denom
+                d1 = clamp(d1, -10.0, 10.0)
+                d2 = d1 - denom
+                call_px = S * N(d1) - K * N(d2)
+                value = call_px if typ == "call" else call_px - S + K
                 if value > mid:
                     hi = v
                 else:
                     lo = v
-            if abs(value - mid) > 0.02:
+            if abs(value - mid) > 0.03:
                 continue
-            pdf = math.exp(-d1 * d1 / 2) / math.sqrt(2 * math.pi)
+            denom = max(v * sqrtT, 1e-6)
+            d1 = clamp((math.log(max(S, 1e-6) / max(K, 1e-6)) + 0.5 * v * v * T) / denom, -10.0, 10.0)
+            pdf = math.exp(-0.5 * d1 * d1) / math.sqrt(2.0 * math.pi)
+            delta_val = N(d1) if typ == "call" else N(d1) - 1.0
+            gamma_val = pdf / max(S * denom, 1e-6)
+            daily_decay = -(S * pdf * v / (2.0 * sqrtT)) * (390.0 / 525600.0)
             leg["greeks"] = {
-                "delta": N(d1) if typ == "call" else N(d1) - 1,
-                "gamma": pdf / (S * v * math.sqrt(T)),
-                "theta": -S * pdf * v / (2 * math.sqrt(T)) * 390 / 525600,
+                "delta": clamp(delta_val, -0.99, 0.99),
+                "gamma": min(gamma_val, 2.0),
+                "theta": daily_decay,
                 "vega": None}
             filled += 1
     log.info("GREEKS COMPUTED | %s", filled)
     return chain
+
 
 # ========================= 11) VOLATILITY / LEVELS / CONVICTION =========================
 def vol_state(ind, chain):
@@ -977,7 +987,6 @@ def score_market(ind, chain, vs, regime, heavy, analog, levels):
         if vs["range_used"] > 1.8: pen += 10
         elif vs["range_used"] > 1.3: pen += 5
     if DEAD_ZONE[0] <= minutes_ny() <= DEAD_ZONE[1]: pen += 3
-    # [v115.3] الخيارات غالية مقارنة بالحركة الفعلية: شراء Call/Put أقل جدوى
     if vs["iv_ratio"] > IV_EXPENSIVE: pen += IV_PENALTY
     conv = clamp(abs(S) + adj - pen, 0, 100)
     return {"S": S, "dir": d, "conv": conv, "parts": {k: round(w[k] * c[k], 1) for k in c},
@@ -1055,7 +1064,7 @@ def build_single(typ, chain, moves, diag=None):
         ask = l["quote"]["ask"]
         c = {"strategy": typ.upper(), "kind": "SINGLE", "legs_signed": [(l, 1)], "credit": False,
              "max_loss_ps": ask * SINGLE_RISK_FRACTION, "cost_ps": ask, "width": None,
-             "clip_lo": -ask, "clip_hi": 1e9, "limit_cap": ask * 1.15}
+             "clip_lo": -ask, "clip_hi": 1e9, "limit_cap": ask * 1.10}
         c["ev"] = candidate_ev(c, moves)
         if best is None or (c["ev"] or -9) > (best["ev"] or -9): best = c
     return best
@@ -1094,7 +1103,7 @@ def build_vertical(kind, chain, moves, diag=None):
     for score, lo, sh, width, net, ml, mg in pairs[:10]:
         c = {"strategy": kind, "kind": "SPREAD", "legs_signed": [(lo, 1), (sh, -1)], "credit": not debit,
              "max_loss_ps": ml, "cost_ps": ml, "width": width, "clip_lo": -ml, "clip_hi": mg,
-             "limit_cap": net + max(0.02, abs(net) * 0.15)}
+             "limit_cap": net + max(0.02, abs(net) * 0.10)}
         c["ev"] = candidate_ev(c, moves)
         if best is None or (c["ev"] or -9) > (best["ev"] or -9): best = c
     return best
@@ -1123,12 +1132,11 @@ def get_buying_power():
 
 def size_position(c, equity, conv, meta_mult):
     frac = RISK_BASE + (RISK_MAX - RISK_BASE) * clamp((conv - CONV_MIN) / (100 - CONV_MIN), 0, 1)
-    frac = min(frac * meta_mult * perf_mult(), RISK_MAX * 1.3)
+    frac = min(frac * meta_mult * perf_mult(), RISK_MAX * 1.2)
     q = min(math.floor(equity * frac / (c["max_loss_ps"] * 100)),
             math.floor(equity * MAX_PREMIUM_FRACTION / (c["cost_ps"] * 100)),
             math.floor(get_buying_power() / (c["cost_ps"] * 100)), MAX_CONTRACTS)
     q = max(0, int(q))
-    # [v115.3] نصف الحجم بعد خسارة حتى يعود الربح
     if q >= 2 and STATE.get("consecutive_losses", 0) >= 1:
         q = max(1, q // 2)
     return q
@@ -1376,7 +1384,7 @@ def handle_exit_order(oid, meta):
             total = meta.get("realized_pnl", 0.0)
             STATE["consecutive_losses"] = STATE["consecutive_losses"] + 1 if total < 0 else 0
             if total < 0:
-                STATE["last_loss_at"] = utc_iso()      # [v115.3] بداية فترة التهدئة
+                STATE["last_loss_at"] = utc_iso()
             ts_update(meta["strategy"], total > 0)
             LEDGER["closed_trades"].append({"order": oid, "strategy": meta["strategy"], "pnl": total,
                                             "reason": reason, "closed_at": utc_iso()})
@@ -1479,9 +1487,9 @@ def decide_exit(meta, ret, held, price):
     if ret <= -HARD_STOP: return "HARD_STOP"
     inval = meta.get("inval")
     if price and inval and held >= 90 and (price - inval) * d < 0: return "INVALIDATION"
-    if peak >= BREAKEVEN_AFTER and ret < 0.02: return "BREAKEVEN_STOP"
+    if peak >= BREAKEVEN_AFTER and ret < 0.05: return "BREAKEVEN_STOP"
     if ret >= TP_FULL: return "TAKE_PROFIT"
-    if peak >= TRAIL_ACTIVATE and peak - ret >= max(0.15, 0.35 * peak): return "TRAILING"
+    if peak >= TRAIL_ACTIVATE and peak - ret >= max(0.12, 0.30 * peak): return "TRAILING"
 
     if meta.get("pre_breakout") and peak >= 0.15:
         ind_ctx = CTX.get("ind")
@@ -1503,7 +1511,7 @@ def decide_exit(meta, ret, held, price):
 def exit_position(oid, meta, qty, reason, snaps, market=False):
     if meta.get("exit_order_id"): return
     attempts = int(meta.get("exit_attempts", 0))
-    if attempts >= 3 or (reason in ("TIME_EXIT", "NEWS_EXIT") and attempts >= 1): market = True
+    if attempts >= 2 or (reason in ("TIME_EXIT", "NEWS_EXIT") and attempts >= 1): market = True
     if meta["kind"] == "SINGLE":
         validate_symbol(meta["symbol"])
         q = extract_quote(snaps.get(meta["symbol"]))
@@ -1512,7 +1520,7 @@ def exit_position(oid, meta, qty, reason, snaps, market=False):
         if market or not q:
             p["type"] = "market"
         else:
-            pad = max(0.01, q["bid"] * 0.04) * (1 + attempts)
+            pad = max(0.01, q["bid"] * 0.05) * (1 + attempts)
             p.update(type="limit", limit_price=f"{max(0.01, round(q['bid'] - pad, 2)):.2f}")
     else:
         lq = extract_quote(snaps.get(meta["long_symbol"]))
@@ -1636,7 +1644,6 @@ def validate_entry(d):
             raise EntryBlocked("لا إضافة: المركز الحالي لم يثبت.")
     if STATE["trades_today"] >= MAX_TRADES_PER_DAY: raise EntryBlocked("حد صفقات اليوم.")
     if STATE["consecutive_losses"] >= MAX_CONSECUTIVE_LOSSES: raise EntryBlocked("خسائر متتالية.")
-    # [v115.3] تهدئة بعد الخسارة: لا صفقة انتقامية
     last_loss = STATE.get("last_loss_at")
     if last_loss:
         left = LOSS_COOLDOWN_SEC - seconds_since(last_loss)
@@ -1664,30 +1671,30 @@ def evaluate_and_enter():
            f"analog={'%.0f%%' % (analog['p_up'] * 100) if analog else 'n/a'} | parts={sc['parts']}")
     log.info(why)
     STATE["last_decision"] = why
-    save_state()
 
     need = CONV_MIN
-    # [v115.3] بعد 13:30 تآكل الوقت أقوى: نطلب قناعة أعلى
     if minutes_ny() >= 13 * 60 + 30:
         need += LATE_CONV_BONUS
     is_pre_breakout = False
 
-    # صائد الانفجارات
-    if chain and ind.get("squeeze") and regime == "RANGE" and vs["iv_ratio"] < 1.15:
-        if heavy_val >= 0.5 and ind["vwap"] - price < ind["scale"]:
+    # [v115.4] صائد الانفجارات يشترط توافق الاتجاه مع heavy وعدم معاكسة S بشدة
+    if chain and ind.get("squeeze") and vs["iv_ratio"] < 1.15:
+        if heavy_val >= 0.55 and sc["S"] >= 0 and ind["vwap"] - price < ind["scale"]:
             d = 1; need = SQUEEZE_CONV_MIN; is_pre_breakout = True
             log.info("🔥 SQUEEZE HUNTER: CALL قبل الانفجار")
-        elif heavy_val <= -0.5 and price - ind["vwap"] < ind["scale"]:
+        elif heavy_val <= -0.55 and sc["S"] <= 0 and price - ind["vwap"] < ind["scale"]:
             d = -1; need = SQUEEZE_CONV_MIN; is_pre_breakout = True
-            log.info("🔥 SQUEEZE HUNTER: PUT قبل الانهيار")
+            log.info("🔥 SQUEEZE HUNTER: PUT قبل الانفجار")
 
     if d == 0:
         reason = f"اتجاه محايد (|S|={abs(sc['S']):.1f} < {DIR_THRESHOLD})"
         note_reject(reason)
         STATE["last_decision"] += f"\n→ مرفوض: {reason}"
+        save_state()
         return None
     if not chain:
         STATE["last_decision"] += "\n→ مرفوض: لا سلسلة خيارات"
+        save_state()
         return None
 
     mx0 = meta_features(sc, analog, None, vs, regime)
@@ -1704,9 +1711,9 @@ def evaluate_and_enter():
         if not c: continue
         ev = c["ev"]
         ev_seen.append(ev)
-        if analog and (ev is None or ev < MIN_EV_RATIO):
+        if analog is not None and (ev is None or ev < MIN_EV_RATIO):
             bump(diag, "ev_low"); continue
-        s = (ev if ev is not None else 0.01) * (0.6 + ts_draw(strat))
+        s = (ev if ev is not None else 0.02) * (0.6 + ts_draw(strat))
         if s > best_score: best, best_score = c, s
     pick = best["strategy"] if best else None
     ev = best["ev"] if best else None
@@ -1750,13 +1757,13 @@ def evaluate_and_enter():
             reason = str(exc)
     note_reject(reason)
     STATE["last_decision"] += f"\n→ مرفوض: {reason}"
+    save_state()
     if conv >= SHADOW_MIN_SCORE: record_shadow(sc, ind, pick, mx, False, reason)
     return None
 
 
 # ========================= 20) NOTIFICATIONS / REPORTS =========================
 def telegram_send(msg):
-    """بدون Telegram: تسجيل في الشاشة وفي ملف التنبيهات."""
     text = str(msg)
     log.info("📣 %s", text.replace("\n", " | "))
     try:
@@ -1813,7 +1820,6 @@ def status_message():
 
 
 def poll_telegram():
-    """إيقاف/استئناف عن طريق إنشاء ملف HALT أو RESUME في مجلد البوت."""
     halt_file = BASE_DIR / "HALT"
     resume_file = BASE_DIR / "RESUME"
     try:
@@ -1851,7 +1857,6 @@ def run_one_cycle():
             log_throttled("closed", 1800, "السوق مغلق — بانتظار الافتتاح.")
             return
         ensure_analog()
-        # [v115.3] لا نبني السياق قبل اكتمال شموع الافتتاح (لا رسائل "جلسة قصيرة")
         if minutes_ny() >= 570 + MIN_SESSION_BARS + 1:
             try:
                 build_context()
