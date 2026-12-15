@@ -1,13 +1,10 @@
 # -*- coding: utf-8 -*-
 """
-صَفاء التحليل v115.4 | SPY 0-DTE | ADAPTIVE ENGINE | PAPER ONLY
-- Conviction score + graded sizing     - Analog forecasting (kNN)
-- EV engine (edge vs option price)     - Meta-labeling (online logistic, advisory)
-- Thompson sampling over strategies    - Volatility engine (straddle vs realized)
-- Put-call parity + gamma walls        - Levels / ORB / heavy-weights
-- Smart exits (partial/BE/trail/time/reversal/level/invalidation)
-- Mid-price entry escalation           - Shadow mode + daily report
-- [v115.4] إصلاح بوابة الانفجارات + تشديد EV والسبريد + تحسين وقف الخسارة وحفظ القرار
+صَفاء التحليل v116.1 | SPY 0-DTE + TOP 50 LEADERS | ADAPTIVE ENGINE | PAPER ONLY
+- قراءة لحظية لأكبر 50 شركة قيادية (تقنية + أدوية + وزن سوقي) لتوجيه SPY وترشيح الأسهم
+- تداول عقود SPY (0-DTE) وعقود أفضل 3 أسهم مرشحة من الـ 50 (0-7 DTE حسب السيولة)
+- منظومة حماية الأرباح المتدرجة (Profit Lock Ladder) لمنع تحول العقد الرابح إلى خسارة
+- جني أرباح جزئي ذكي + ملاحقة متحركة تتشدد مع ارتفاع الربح + كشف موت الزخم
 """
 import os, sys, json, time, uuid, math, re, logging, hashlib, random, shutil
 from pathlib import Path
@@ -16,94 +13,105 @@ from zoneinfo import ZoneInfo
 import requests
 
 # ========================= 1) CONFIG =========================
-VERSION = "115.4"
-UNDERLYING = "SPY"
+VERSION = "116.1"
+PRIMARY_SYMBOL = "SPY"
 NY = ZoneInfo("America/New_York")
 UTC = timezone.utc
 
 BASE_DIR = Path(os.getenv("BOT_DATA_DIR", "."))
 BASE_DIR.mkdir(parents=True, exist_ok=True)
-STATE_FILE = BASE_DIR / "safaa_v115_state.json"
-LEDGER_FILE = BASE_DIR / "safaa_v115_ledger.json"
-INIT_FILE = BASE_DIR / "safaa_v115_initialized.flag"
-LOCK_FILE = BASE_DIR / "safaa_v115.lock"
+STATE_FILE = BASE_DIR / "safaa_v116_state.json"
+LEDGER_FILE = BASE_DIR / "safaa_v116_ledger.json"
+INIT_FILE = BASE_DIR / "safaa_v116_initialized.flag"
+LOCK_FILE = BASE_DIR / "safaa_v116.lock"
 
 API_KEY = os.getenv("APCA_API_KEY_ID", "").strip()
 API_SECRET = os.getenv("APCA_API_SECRET_KEY", "").strip()
 TRADING_URL = os.getenv("APCA_API_BASE_URL", "https://paper-api.alpaca.markets").rstrip("/")
 DATA_URL = os.getenv("APCA_DATA_URL", "https://data.alpaca.markets").rstrip("/")
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 if "paper" not in TRADING_URL.lower():
-    raise RuntimeError("v115 تعمل على Paper فقط.")
+    raise RuntimeError("v116 تعمل على Paper فقط.")
 if os.getenv("ALLOW_LIVE_TRADING", "false").lower() == "true":
     raise RuntimeError("التداول الحقيقي ممنوع.")
 
-ALL_STRATEGIES = ["CALL", "PUT", "BULL_CALL_SPREAD", "BEAR_PUT_SPREAD",
-                  "BULL_PUT_SPREAD", "BEAR_CALL_SPREAD"]
-STRATEGY_MODE = os.getenv("STRATEGY_MODE", "SINGLES").upper()
-if STRATEGY_MODE not in ("AUTO", "SINGLES") and STRATEGY_MODE not in ALL_STRATEGIES:
-    raise RuntimeError(f"STRATEGY_MODE غير صالح: {STRATEGY_MODE}")
+# --- قائمة أفضل 50 شركة (تقنية + أشباه موصلات + أدوية + قياديات المؤشر)
+TOP_50_LEADERS = {
+    # عمالقة التقنية وأشباه الموصلات (وزن عالٍ)
+    "AAPL": 1.6, "MSFT": 1.6, "NVDA": 1.7, "AMZN": 1.4, "META": 1.3,
+    "GOOGL": 1.3, "AVGO": 1.3, "TSLA": 1.3, "AMD": 1.2, "NFLX": 1.1,
+    "CRM": 1.0, "ORCL": 1.1, "ADBE": 1.0, "QCOM": 1.1, "TXN": 1.0,
+    "INTC": 0.9, "MU": 1.1, "AMAT": 1.0, "LRCX": 1.0, "PANW": 1.0,
+    "NOW": 1.0, "UBER": 1.0, "SHOP": 0.9, "PLTR": 1.0, "SMCI": 0.9,
+    # عمالقة الأدوية والرعاية الصحية
+    "LLY": 1.4, "UNH": 1.3, "JNJ": 1.1, "ABBV": 1.1, "MRK": 1.1,
+    "TMO": 1.0, "ABT": 1.0, "AMGN": 1.1, "ISRG": 1.0, "PFE": 0.9,
+    "GILD": 1.0, "VRTX": 1.0, "REGN": 1.0, "BMY": 0.9, "BIIB": 0.9,
+    # قياديات مالية وصناعية واستهلاكية لتوازن قراءة السوق
+    "BAC": 1.1, "JPM": 1.2, "V": 1.1, "MA": 1.1, "WMT": 1.1,
+    "COST": 1.1, "HD": 1.0, "XOM": 1.0, "CAT": 1.0, "GS": 1.0
+}
+TOP_50_SYMBOLS = list(TOP_50_LEADERS.keys())
+TRADEABLE_STOCKS = [
+    "AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "AVGO", "TSLA",
+    "AMD", "NFLX", "CRM", "ORCL", "MU", "PLTR", "LLY", "UNH", "ABBV", "AMGN"
+]
 
-# --- Risk
+# --- Risk & Sizing
 RISK_BASE = 0.005
 RISK_MAX = 0.01
 MAX_DAILY_DRAWDOWN = 0.02
 MAX_PREMIUM_FRACTION = 0.015
 MAX_OPEN_POSITIONS = 1
-MAX_TRADES_PER_DAY = 6           # [v115.4] تقليل الإفراط في التداول على 0-DTE
+MAX_TRADES_PER_DAY = 6
 MAX_CONSECUTIVE_LOSSES = 3
 MAX_CONTRACTS = 3
-LOSS_COOLDOWN_SEC = 900          # [v115.4] تهدئة 15 دقيقة بعد أي خسارة
+LOSS_COOLDOWN_SEC = 900
 
-SINGLE_RISK_FRACTION = 0.60
+SINGLE_RISK_FRACTION = 0.65
 ADD_ON_MIN_RETURN = 0.25
 
-# [v115.4] بوابات منطقية أكثر انضباطاً
+# --- Gates & Intelligence
 DIR_THRESHOLD = 10
 CONV_MIN = 48
-MIN_EV_RATIO = 0.02              # [v115.4] اشتراط EV إيجابي عند توفر المحاكاة
-META_MIN_N = 10 ** 9             # النموذج الثاني استشاري فقط
+MIN_EV_RATIO = 0.02
+META_MIN_N = 10 ** 9
 META_MIN_P = 0.52
 
-# [v115.4] ذكاء إضافي
-LATE_CONV_BONUS = 6              # قناعة إضافية مطلوبة بعد 13:30 (تآكل الوقت أسرع)
-IV_EXPENSIVE = 1.55              # الخيارات غالية مقارنة بالحركة الفعلية
+LATE_CONV_BONUS = 6
+IV_EXPENSIVE = 1.55
 IV_PENALTY = 5
-SQUEEZE_CONV_MIN = 42           # [v115.4] رفع الحد الأدنى لصائد الانفجارات
+SQUEEZE_CONV_MIN = 42
 
 SHADOW_MIN_SCORE = 40
 SHADOW_HORIZON = 15
 SHADOW_WIN_ATR = 0.25
 
-STRATEGY_MODE = "SINGLES"
-
 # --- Options selection
-TARGET_DELTA_MIN, TARGET_DELTA_MAX, TARGET_DELTA = 0.35, 0.68, 0.50
-SPREAD_DELTA_MIN, SPREAD_DELTA_MAX = 0.10, 0.70
-MAX_SPREAD_PERCENT = 0.15        # [v115.4] منع العقود ذات السبريد الواسع جداً
+TARGET_DELTA_MIN, TARGET_DELTA_MAX, TARGET_DELTA = 0.38, 0.66, 0.50
+MAX_SPREAD_PERCENT_SPY = 0.14
+MAX_SPREAD_PERCENT_STK = 0.12
 REQUIRE_QUOTE_SIZES = False
-MIN_OPTION_ASK, MAX_OPTION_ASK = 0.20, 8.50
-STRIKE_WINDOW = 12.0
-SPREAD_MIN_WIDTH, SPREAD_MAX_WIDTH = 1.0, 5.0
-SPREAD_MAX_DEBIT, SPREAD_MIN_CREDIT = 3.5, 0.12
+MIN_OPTION_ASK, MAX_OPTION_ASK = 0.25, 8.50
+STRIKE_WINDOW_PCT = 0.025
 MAX_OPTION_QUOTE_AGE = 180
+STOCK_MAX_DTE = 7
 
-# --- Exits
-HARD_STOP = 0.30                 # [v115.4] وقف خسارة أضبط لـ 0-DTE بدل 45%
+# --- Profit Lock Ladder & Exits (منظومة حماية الربح المتدرجة)
+HARD_STOP = 0.35                  # وقف خسارة مضبوط لتقليل الخروج من الذبذبات اللحظية
 STOP_ATR_MULT = 0.85
-BREAKEVEN_AFTER = 0.25
-PARTIAL_AT = 0.30
-TP_FULL = 0.85
-TRAIL_ACTIVATE = 0.35
+SHIELD_TRIGGER = 0.12             # عند +12% ربح يتفعل درع التعادل
+SHIELD_FLOOR = 0.02               # لا يُسمح بالخروج بأقل من +2% بعد تفعيل الدرع
+PARTIAL_AT = 0.20                 # جني أرباح جزئي مبكر عند +20%
+TP_FULL = 0.85                    # هدف كامل +85%
+TRAIL_STAGE_1 = 0.22              # تفعيل الملاحقة المتحركة عند +22%
+TRAIL_STAGE_2 = 0.40              # تشديد الملاحقة عند +40%
 TIME_STOP_SEC = 900
 REVERSAL_CONV = 55
 
 # --- Times
 ENTRY_START = 9 * 60 + 55
-ENTRY_END = 14 * 60
-LATE_SPREAD_AFTER = 14 * 60
+ENTRY_END = 14 * 60 + 15
 FORCE_EXIT = 15 * 60 + 45
 DEAD_ZONE = (11 * 60 + 30, 13 * 60 + 30)
 
@@ -111,7 +119,7 @@ DEAD_ZONE = (11 * 60 + 30, 13 * 60 + 30)
 SCAN_SECONDS = 10
 REQUEST_TIMEOUT = 15
 MAX_API_RETRIES = 3
-ENTRY_STEPS = [0.35, 0.60, 0.80] # [v115.4] تجنب دفع 100% من الـ Ask مباشرة
+ENTRY_STEPS = [0.35, 0.60, 0.80]
 ENTRY_STEP_SECONDS = 10
 EXIT_ORDER_TIMEOUT = 15
 RECONCILE_INTERVAL = 30
@@ -119,10 +127,9 @@ RECONCILE_INTERVAL = 30
 # --- Indicators
 RSI_PERIOD = 14
 MIN_SESSION_BARS = 26
-SPY_MAX_BAR_AGE = 420
+MAX_BAR_AGE = 420
 ANALOG_K = 150
 ANALOG_MIN_ROWS = 400
-HEAVY = ["AAPL", "MSFT", "NVDA", "AMZN"]
 FEED = os.getenv("ALPACA_STOCK_FEED", "iex").lower().strip()
 OPT_FEED = os.getenv("ALPACA_OPTIONS_FEED", "indicative")
 
@@ -133,8 +140,8 @@ RESET_HALT_ON_START = os.getenv("RESET_HALT_ON_START", "false").lower() == "true
 logging.basicConfig(
     level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s",
     handlers=[logging.StreamHandler(sys.stdout),
-              logging.FileHandler(BASE_DIR / "safaa_v115.log", encoding="utf-8")])
-log = logging.getLogger("SAFAA115")
+              logging.FileHandler(BASE_DIR / "safaa_v116.log", encoding="utf-8")])
+log = logging.getLogger("SAFAA116")
 
 
 class APIError(Exception): pass
@@ -280,7 +287,7 @@ def default_state():
             "halted": False, "halt_reason": None, "halt_scope": None,
             "trading_day": today_str(), "starting_equity": None, "daily_pnl": 0.0,
             "trades_today": 0, "consecutive_losses": 0, "last_candle_id": None,
-            "last_reconciliation": None, "telegram_offset": None, "position_meta": {},
+            "last_reconciliation": None, "position_meta": {},
             "meta_w": [0.0] * 8, "meta_n": 0, "ts": {}, "last_decision": "لا قرار بعد.",
             "report_day": None, "day_rejects": {}, "last_loss_at": None}
 
@@ -293,7 +300,12 @@ STATE = None
 LEDGER = None
 CTX = {}
 ANALOG = {"day": None, "rows": [], "retry_at": 0}
-_CACHE = {"clock": (0, None), "account": (0, None), "levels": (None, None), "heavy": (0, 0.0)}
+_CACHE = {
+    "clock": (0, None),
+    "account": (0, None),
+    "levels": {},
+    "top50": (0, {"bias": 0.0, "tech_bias": 0.0, "pharma_bias": 0.0, "movers": [], "scores": {}})
+}
 
 
 def save_state():
@@ -389,7 +401,7 @@ def force_exit_time_reached(): return minutes_ny() >= FORCE_EXIT
 
 
 def any_pending_orders():
-    return any(m.get("status") in ("PENDING_ENTRY", "PENDING_LEG1", "PENDING_LEG2", "PENDING_EXIT")
+    return any(m.get("status") in ("PENDING_ENTRY", "PENDING_EXIT")
                for m in STATE["position_meta"].values())
 
 
@@ -446,7 +458,7 @@ def check_daily_risk():
         halt_bot("خسائر متتالية.", "DAY"); raise SafetyHalt("خسائر متتالية")
 
 
-# ========================= 7) MARKET DATA =========================
+# ========================= 7) MARKET DATA & TOP 50 SCANNER =========================
 def parse_bar(item):
     try:
         t = parse_ts(item.get("t"))
@@ -473,24 +485,26 @@ def fetch_bars_paged(symbol, timeframe, start, end):
     return [b for b in out if b]
 
 
-def get_spy_bars():
+def get_symbol_bars(symbol, hours=8):
     last = None
     for attempt in range(2):
         try:
             now = utc_now()
-            r = data_api("GET", f"/v2/stocks/{UNDERLYING}/bars", {
+            r = data_api("GET", f"/v2/stocks/{symbol}/bars", {
                 "timeframe": "1Min", "limit": 1000, "adjustment": "raw", "feed": FEED,
-                "sort": "desc", "start": (now - timedelta(hours=8)).isoformat(), "end": now.isoformat()})
+                "sort": "desc", "start": (now - timedelta(hours=hours)).isoformat(), "end": now.isoformat()})
             bars = [parse_bar(x) for x in (r.get("bars") or [])]
             bars = sorted({b["t"]: b for b in bars if b}.values(), key=lambda x: x["t"])
             done = [b for b in bars if b["t"] + timedelta(minutes=1) <= now]
-            if len(done) < MIN_SESSION_BARS: raise MarketDataUnavailable("شموع غير كافية.")
+            if len(done) < MIN_SESSION_BARS:
+                raise MarketDataUnavailable(f"شموع غير كافية لـ {symbol}.")
             age = (now - (done[-1]["t"] + timedelta(minutes=1))).total_seconds()
-            if age > SPY_MAX_BAR_AGE: raise MarketDataUnavailable(f"بيانات قديمة {age:.0f}s")
+            if age > MAX_BAR_AGE:
+                raise MarketDataUnavailable(f"بيانات قديمة لـ {symbol} ({age:.0f}s)")
             return done
         except (APIError, MarketDataUnavailable) as exc:
             last = exc
-            time.sleep(1.5)
+            time.sleep(1.0)
     raise MarketDataUnavailable(str(last))
 
 
@@ -504,44 +518,109 @@ def session_bars(bars, day=None):
     return out
 
 
-def daily_levels():
-    day = today_str()
-    if _CACHE["levels"][0] == day: return _CACHE["levels"][1]
+def daily_levels(symbol=PRIMARY_SYMBOL):
+    key = f"{symbol}_{today_str()}"
+    if key in _CACHE["levels"]:
+        return _CACHE["levels"][key]
     res = None
     try:
         now = utc_now()
-        bars = fetch_bars_paged(UNDERLYING, "1Day", now - timedelta(days=12), now)
+        bars = fetch_bars_paged(symbol, "1Day", now - timedelta(days=12), now)
         prev = [b for b in bars if b["t"].astimezone(NY).date() < today_ny()]
         if prev:
             b = prev[-1]
             res = {"high": b["high"], "low": b["low"], "close": b["close"], "range": b["high"] - b["low"]}
     except Exception as exc:
-        log.warning("تعذر جلب الشمعة اليومية: %s", exc)
-    _CACHE["levels"] = (day, res)
+        log.warning("تعذر جلب الشمعة اليومية لـ %s: %s", symbol, exc)
+    _CACHE["levels"][key] = res
     return res
 
 
-def heavy_bias():
-    t, v = _CACHE["heavy"]
-    if time.time() - t < 60: return v
-    val = 0.0
+PHARMA_SET = {"LLY", "UNH", "JNJ", "ABBV", "MRK", "TMO", "ABT", "AMGN", "ISRG", "PFE", "GILD", "VRTX", "REGN", "BMY", "BIIB"}
+TECH_SET = {"AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "AVGO", "TSLA", "AMD", "NFLX", "CRM", "ORCL", "ADBE", "QCOM", "TXN", "INTC", "MU", "AMAT", "LRCX", "PANW", "NOW", "UBER", "SHOP", "PLTR", "SMCI"}
+
+
+def scan_top_50():
+    t, cached = _CACHE["top50"]
+    if time.time() - t < 60:
+        return cached
+
+    weighted_sum = 0.0
+    total_w = 0.0
+    tech_vals, pharma_vals = [], []
+    scores = {}
+    candidates = []
+
     try:
         now = utc_now()
-        r = data_api("GET", "/v2/stocks/bars", {
-            "symbols": ",".join(HEAVY), "timeframe": "5Min", "limit": 1000, "adjustment": "raw",
-            "feed": FEED, "sort": "asc", "start": (now - timedelta(hours=3)).isoformat()})
-        vals = []
-        for sym, arr in (r.get("bars") or {}).items():
-            bs = [parse_bar(x) for x in arr]
-            bs = [b for b in bs if b]
-            if len(bs) >= 4:
-                ch = (bs[-1]["close"] - bs[-4]["close"]) / bs[-4]["close"]
-                vals.append(clamp(ch / 0.002, -1, 1))
-        val = average(vals) or 0.0
+        for i in range(0, len(TOP_50_SYMBOLS), 25):
+            batch = TOP_50_SYMBOLS[i:i + 25]
+            r = data_api("GET", "/v2/stocks/bars", {
+                "symbols": ",".join(batch), "timeframe": "5Min", "limit": 1000,
+                "adjustment": "raw", "feed": FEED, "sort": "asc",
+                "start": (now - timedelta(hours=3)).isoformat()
+            })
+            bars_map = r.get("bars") or {}
+            for sym in batch:
+                arr = bars_map.get(sym) or []
+                bs = [parse_bar(x) for x in arr]
+                bs = [b for b in bs if b]
+                if len(bs) < 6:
+                    continue
+                c_now = bs[-1]["close"]
+                c_15m = bs[-4]["close"]
+                c_30m = bs[-7]["close"] if len(bs) >= 7 else bs[0]["close"]
+
+                ret_15m = (c_now - c_15m) / c_15m
+                ret_30m = (c_now - c_30m) / c_30m
+
+                vols = [b["volume"] for b in bs[-6:-1]]
+                avg_v = average(vols) or 1.0
+                vol_ratio = bs[-1]["volume"] / avg_v if avg_v > 0 else 1.0
+
+                norm_move = clamp((ret_15m / 0.0035) * 0.65 + (ret_30m / 0.0055) * 0.35, -1.0, 1.0)
+                w = TOP_50_LEADERS.get(sym, 1.0)
+                weighted_sum += norm_move * w
+                total_w += w
+                scores[sym] = round(norm_move, 3)
+
+                if sym in TECH_SET:
+                    tech_vals.append(norm_move)
+                elif sym in PHARMA_SET:
+                    pharma_vals.append(norm_move)
+
+                if sym in TRADEABLE_STOCKS and abs(norm_move) >= 0.45 and vol_ratio >= 1.15:
+                    if sign(ret_15m) == sign(ret_30m) and ret_15m != 0:
+                        rank_score = abs(norm_move) * 70 + min(vol_ratio, 3.0) * 10
+                        candidates.append({
+                            "symbol": sym,
+                            "dir": sign(norm_move),
+                            "norm": norm_move,
+                            "vol_ratio": round(vol_ratio, 2),
+                            "rank": round(rank_score, 1),
+                            "sector": "PHARMA" if sym in PHARMA_SET else "TECH"
+                        })
+
+        bias = weighted_sum / total_w if total_w > 0 else 0.0
+        tech_bias = average(tech_vals) or 0.0
+        pharma_bias = average(pharma_vals) or 0.0
+        candidates.sort(key=lambda x: x["rank"], reverse=True)
+
+        result = {
+            "bias": round(bias, 3),
+            "tech_bias": round(tech_bias, 3),
+            "pharma_bias": round(pharma_bias, 3),
+            "movers": candidates[:3],
+            "scores": scores
+        }
+        _CACHE["top50"] = (time.time(), result)
+        log.info("TOP50 SCAN | MarketBias=%+.2f | Tech=%+.2f | Pharma=%+.2f | TopMovers=%s",
+                 bias, tech_bias, pharma_bias,
+                 [(m["symbol"], m["dir"], m["rank"]) for m in result["movers"]])
+        return result
     except Exception as exc:
-        log.warning("heavy bias: %s", exc)
-    _CACHE["heavy"] = (time.time(), val)
-    return val
+        log.warning("TOP50 SCAN ERROR: %s", exc)
+        return cached
 
 
 # ========================= 8) INDICATORS =========================
@@ -633,7 +712,7 @@ def classify_regime(ind):
     return "MIXED"
 
 
-# ========================= 9) ANALOG FORECASTING (kNN) =========================
+# ========================= 9) ANALOG FORECASTING (kNN FOR SPY) =========================
 KNN_W = [1.2, 1.0, 0.6, 1.1, 0.7, 0.4]
 
 
@@ -689,7 +768,7 @@ def attach_forward(rows, bars, horizon=SHADOW_HORIZON):
 
 def build_analog_db():
     now = utc_now()
-    raw = fetch_bars_paged(UNDERLYING, "1Min", now - timedelta(days=32), now)
+    raw = fetch_bars_paged(PRIMARY_SYMBOL, "1Min", now - timedelta(days=32), now)
     by_day = {}
     for b in raw:
         by_day.setdefault(b["t"].astimezone(NY).date(), []).append(b)
@@ -730,8 +809,8 @@ def analog_forecast(feat):
             "fwds": [fw for _, fw in top], "n": len(top)}
 
 
-# ========================= 10) OPTIONS CHAIN =========================
-OPTION_RE = re.compile(r"^SPY\d{6}[CP]\d{8}$")
+# ========================= 10) OPTIONS CHAIN (MULTI-SYMBOL) =========================
+OPTION_RE = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
 
 
 def get_option_snapshots(symbols):
@@ -769,38 +848,61 @@ def extract_greeks(snapshot):
     return {n: safe_float(g.get(n)) for n in ("delta", "gamma", "theta", "vega")}
 
 
-def get_contracts(opt_type, price):
-    r = trading_api("GET", "/v2/options/contracts", {
-        "underlying_symbols": UNDERLYING, "status": "active", "type": opt_type,
-        "expiration_date": today_str(), "strike_price_gte": f"{price - STRIKE_WINDOW:.2f}",
-        "strike_price_lte": f"{price + STRIKE_WINDOW:.2f}", "limit": 1000})
+def get_contracts_for_symbol(underlying, opt_type, price):
+    win = max(2.0, round(price * STRIKE_WINDOW_PCT, 2))
+    params = {
+        "underlying_symbols": underlying,
+        "status": "active",
+        "type": opt_type,
+        "strike_price_gte": f"{price - win:.2f}",
+        "strike_price_lte": f"{price + win:.2f}",
+        "limit": 1000
+    }
+    if underlying == PRIMARY_SYMBOL:
+        params["expiration_date"] = today_str()
+    else:
+        params["expiration_date_gte"] = today_str()
+        params["expiration_date_lte"] = (today_ny() + timedelta(days=STOCK_MAX_DTE)).isoformat()
+
+    r = trading_api("GET", "/v2/options/contracts", params)
     out = []
     for c in r.get("option_contracts") or []:
         sym = str(c.get("symbol", "")).strip()
         if OPTION_RE.match(sym) and c.get("status") == "active" and c.get("tradable") is not False:
             out.append(c)
+
+    if underlying != PRIMARY_SYMBOL and out:
+        nearest_exp = min(c["expiration_date"] for c in out)
+        out = [c for c in out if c["expiration_date"] == nearest_exp]
     return out
 
 
-def _build_chain_raw(price):
-    raw = {"call": get_contracts("call", price), "put": get_contracts("put", price)}
+def build_chain_for_symbol(underlying, price):
+    raw = {"call": get_contracts_for_symbol(underlying, "call", price),
+           "put": get_contracts_for_symbol(underlying, "put", price)}
     syms = [c["symbol"] for t in raw for c in raw[t]]
-    if not syms: raise EntryBlocked("لا عقود 0DTE متاحة.")
+    if not syms:
+        raise EntryBlocked(f"لا عقود متاحة لـ {underlying}.")
     snaps = get_option_snapshots(syms)
-    chain = {"call": [], "put": []}
+    chain = {"call": [], "put": [], "underlying": underlying, "dte": 0}
     for t in ("call", "put"):
         for c in raw[t]:
             snap = snaps.get(c["symbol"])
             q = extract_quote(snap)
             if not q: continue
-            chain[t].append({"symbol": c["symbol"], "type": t, "strike": float(c["strike_price"]),
-                             "expiration": c["expiration_date"], "quote": q, "greeks": extract_greeks(snap),
-                             "oi": int(safe_float(c.get("open_interest"), 0) or 0)})
+            exp_dt = date.fromisoformat(c["expiration_date"])
+            dte = max(0, (exp_dt - today_ny()).days)
+            chain["dte"] = dte
+            chain[t].append({
+                "symbol": c["symbol"], "underlying": underlying, "type": t,
+                "strike": float(c["strike_price"]), "expiration": c["expiration_date"],
+                "dte": dte, "quote": q, "greeks": extract_greeks(snap),
+                "oi": int(safe_float(c.get("open_interest"), 0) or 0)
+            })
     n_q = len(chain["call"]) + len(chain["put"])
-    n_d = sum(1 for t in ("call", "put") for l in chain[t] if l["greeks"].get("delta") is not None)
-    log.info("CHAIN | contracts=%s | with_fresh_quote=%s | with_delta=%s", len(syms), n_q, n_d)
     if n_q == 0:
-        raise EntryBlocked(f"لا quotes حديثة (عقود={len(syms)}، feed={OPT_FEED})")
+        raise EntryBlocked(f"لا quotes حديثة لـ {underlying}")
+
     by_k = {}
     for t in ("call", "put"):
         for l in chain[t]: by_k.setdefault(l["strike"], {})[t] = l
@@ -810,65 +912,34 @@ def _build_chain_raw(price):
         k = min(both, key=lambda x: abs(x - price))
         c, p = by_k[k]["call"]["quote"]["mid"], by_k[k]["put"]["quote"]["mid"]
         chain.update(atm=k, straddle=c + p, parity=k + c - p)
+
     calls_up = [l for l in chain["call"] if l["strike"] >= price and l["oi"] > 0]
     puts_dn = [l for l in chain["put"] if l["strike"] <= price and l["oi"] > 0]
     chain["call_wall"] = max(calls_up, key=lambda l: l["oi"])["strike"] if calls_up else None
     chain["put_wall"] = max(puts_dn, key=lambda l: l["oi"])["strike"] if puts_dn else None
-    return chain
 
-
-def liquid_legs(chain, typ, dmin, dmax, diag=None):
-    out = []
-    for l in chain[typ]:
-        q, d = l["quote"], l["greeks"].get("delta")
-        if d is None:
-            bump(diag, "no_delta"); continue
-        if not dmin <= abs(d) <= dmax:
-            bump(diag, "delta_range"); continue
-        if (typ == "call" and d <= 0) or (typ == "put" and d >= 0):
-            bump(diag, "wrong_delta_sign"); continue
-        if q["bid"] <= 0:
-            bump(diag, "no_bid"); continue
-        if REQUIRE_QUOTE_SIZES and (q["bid_size"] <= 0 or q["ask_size"] <= 0):
-            bump(diag, "no_size"); continue
-        if q["spread_percent"] > MAX_SPREAD_PERCENT:
-            bump(diag, "wide_spread"); continue
-        out.append(l)
-    return out
-
-
-def build_chain(price):
-    chain = _build_chain_raw(price)
     S = chain.get("parity") or price
-    rem_min = max(15, 960 - minutes_ny())
-    T = rem_min / 525600.0
-    sqrtT = math.sqrt(T)
     N = lambda x: 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
-    filled = 0
     for typ in ("call", "put"):
         for leg in chain[typ]:
             if leg["greeks"].get("delta") is not None:
                 continue
+            rem_min = max(15, (960 - minutes_ny()) + leg["dte"] * 390)
+            T = rem_min / 525600.0
+            sqrtT = math.sqrt(T)
             K, mid = leg["strike"], leg["quote"]["mid"]
-            lo, hi = 0.05, 3.0
-            d1 = 0.0
-            v = 0.25
-            value = mid
+            lo, hi, v, value = 0.05, 3.0, 0.25, mid
             for _ in range(45):
                 v = 0.5 * (lo + hi)
                 denom = v * sqrtT
-                if denom <= 1e-9:
-                    break
-                d1 = (math.log(max(S, 1e-6) / max(K, 1e-6)) + 0.5 * v * v * T) / denom
-                d1 = clamp(d1, -10.0, 10.0)
+                if denom <= 1e-9: break
+                d1 = clamp((math.log(max(S, 1e-6) / max(K, 1e-6)) + 0.5 * v * v * T) / denom, -10.0, 10.0)
                 d2 = d1 - denom
                 call_px = S * N(d1) - K * N(d2)
                 value = call_px if typ == "call" else call_px - S + K
-                if value > mid:
-                    hi = v
-                else:
-                    lo = v
-            if abs(value - mid) > 0.03:
+                if value > mid: hi = v
+                else: lo = v
+            if abs(value - mid) > 0.05:
                 continue
             denom = max(v * sqrtT, 1e-6)
             d1 = clamp((math.log(max(S, 1e-6) / max(K, 1e-6)) + 0.5 * v * v * T) / denom, -10.0, 10.0)
@@ -880,34 +951,53 @@ def build_chain(price):
                 "delta": clamp(delta_val, -0.99, 0.99),
                 "gamma": min(gamma_val, 2.0),
                 "theta": daily_decay,
-                "vega": None}
-            filled += 1
-    log.info("GREEKS COMPUTED | %s", filled)
+                "vega": None
+            }
     return chain
 
 
-# ========================= 11) VOLATILITY / LEVELS / CONVICTION =========================
-def vol_state(ind, chain):
-    rem = max(1, 960 - minutes_ny())
+def liquid_legs(chain, typ, dmin, dmax, max_sp_pct, diag=None):
+    out = []
+    for l in chain[typ]:
+        q, d = l["quote"], l["greeks"].get("delta")
+        if d is None:
+            bump(diag, "no_delta"); continue
+        if not dmin <= abs(d) <= dmax:
+            bump(diag, "delta_range"); continue
+        if (typ == "call" and d <= 0) or (typ == "put" and d >= 0):
+            bump(diag, "wrong_delta_sign"); continue
+        if q["bid"] <= 0:
+            bump(diag, "no_bid"); continue
+        if q["spread_percent"] > max_sp_pct:
+            bump(diag, "wide_spread"); continue
+        out.append(l)
+    return out
+
+
+# ========================= 11) VOLATILITY / LEVELS / SCORING =========================
+def vol_state(symbol, ind, chain):
+    dte = chain.get("dte", 0) if chain else 0
+    rem = max(1, (960 - minutes_ny()) + dte * 390)
     c = ind["closes"][-31:]
     rets = [(c[i] - c[i - 1]) / c[i - 1] for i in range(1, len(c))]
     proj = std(rets) * ind["price"] * math.sqrt(rem) * 0.8
     straddle = chain.get("straddle") if chain else None
     iv_ratio = straddle / proj if straddle and proj > 0 else 1.0
-    dl = daily_levels()
+    dl = daily_levels(symbol)
     prev_range = dl["range"] if dl else None
     range_used = (ind["day_hi"] - ind["day_lo"]) / max(prev_range, 1.0) if prev_range else 0.5
     return {"iv_ratio": iv_ratio, "range_used": range_used, "straddle": straddle, "remaining": rem}
 
 
-def collect_levels(price, ind, chain, scale):
+def collect_levels(symbol, price, ind, chain, scale):
     lv = []
-    dl = daily_levels()
+    dl = daily_levels(symbol)
     if dl: lv += [dl["high"], dl["low"], dl["close"]]
     if ind["or_hi"]: lv += [ind["or_hi"], ind["or_lo"]]
     lv += [ind["day_hi"], ind["day_lo"]]
-    base = math.floor(price / 5) * 5
-    lv += [base, base + 5]
+    step = 5 if price >= 200 else 2.5 if price >= 50 else 1
+    base = math.floor(price / step) * step
+    lv += [base, base + step]
     if chain:
         lv += [x for x in (chain.get("call_wall"), chain.get("put_wall")) if x]
     up = sorted(x for x in lv if x > price + 0.03)
@@ -919,11 +1009,15 @@ def collect_levels(price, ind, chain, scale):
     return {"room_up": room_up, "room_dn": room_dn, "target_up": tgt_up, "target_dn": tgt_dn}
 
 
-W = {"trend1": 10, "trend5": 6, "vwap": 10, "mom": 6, "rsi": 5, "vol": 7, "orb": 10,
-     "heavy": 8, "parity": 6, "analog": 16, "vpos": 8}
+W_SPY = {"trend1": 10, "trend5": 6, "vwap": 10, "mom": 6, "rsi": 5, "vol": 7, "orb": 10,
+         "top50": 14, "parity": 6, "analog": 14, "vpos": 8}
+
+W_STK = {"trend1": 14, "trend5": 10, "vwap": 12, "mom": 10, "rsi": 6, "vol": 10, "orb": 12,
+         "top50": 14, "parity": 4, "vpos": 8}
 
 
-def score_market(ind, chain, vs, regime, heavy, analog, levels):
+def score_asset(symbol, ind, chain, vs, regime, top50_data, analog, levels):
+    is_spy = (symbol == PRIMARY_SYMBOL)
     p, scale = ind["price"], ind["scale"]
     c = {}
     c["trend1"] = clamp((ind["ema9"] - ind["ema21"]) / (0.35 * scale), -1, 1)
@@ -933,8 +1027,6 @@ def score_market(ind, chain, vs, regime, heavy, analog, levels):
     elif e3 > e8 and p > e8: c["trend5"] = 1.0
     elif e3 < e8 and p < e8: c["trend5"] = -1.0
     else: c["trend5"] = 0.3 if e3 > e8 else -0.3
-    if c["trend5"] > 0 and z < -1.0:
-        c["trend5"] *= 0.5
 
     if regime == "TREND":
         c["vwap"] = clamp(z / 1.5, -1, 1)
@@ -944,56 +1036,73 @@ def score_market(ind, chain, vs, regime, heavy, analog, levels):
     cl = ind["closes"]
     c["mom"] = clamp((cl[-1] - cl[-4]) / (ind["atr1"] * math.sqrt(3)) / 1.5, -1, 1)
     r = ind["rsi"]
-    if regime == "TREND":
-        c["rsi"] = clamp((r - 50) / 20, -1, 1)
-    else:
-        c["rsi"] = 0.3 if r < 22 else -0.3 if r > 78 else clamp((r - 50) / 20, -1, 1)
+    c["rsi"] = clamp((r - 50) / 20, -1, 1) if regime == "TREND" else (0.3 if r < 22 else -0.3 if r > 78 else clamp((r - 50) / 20, -1, 1))
     c["vol"] = clamp(ind["vr"] - 1, 0, 1) * sign(p - ind["prev"])
+
     orv = 0.0
     if ind["or_hi"]:
         if p > ind["or_hi"]: orv = 1.0 if p - ind["or_hi"] < 1.2 * scale else 0.4
         elif p < ind["or_lo"]: orv = -1.0 if ind["or_lo"] - p < 1.2 * scale else -0.4
     c["orb"] = orv
+
     vpos = 0.0
     if ind["or_hi"]:
         if p < ind["vwap"] and p < ind["or_lo"]: vpos = -1.0
         elif p > ind["vwap"] and p > ind["or_hi"]: vpos = 1.0
     c["vpos"] = vpos
-    c["heavy"] = heavy
+
+    if is_spy:
+        c["top50"] = top50_data["bias"]
+    else:
+        sector_b = top50_data["pharma_bias"] if symbol in PHARMA_SET else top50_data["tech_bias"]
+        stk_b = top50_data["scores"].get(symbol, 0.0)
+        c["top50"] = clamp(0.6 * stk_b + 0.4 * sector_b, -1, 1)
+
     c["parity"] = clamp((chain["parity"] - p) / (0.3 * scale), -1, 1) if chain and chain.get("parity") else 0.0
-    if analog:
+
+    if is_spy and analog:
         v = clamp((analog["p_up"] - 0.5) / 0.15, -1, 1)
         c["analog"] = v if sign(analog["mean"]) == sign(analog["p_up"] - 0.5) else v * 0.5
-    else:
+    elif is_spy:
         c["analog"] = 0.0
-    w = dict(W)
+
+    w = dict(W_SPY if is_spy else W_STK)
     if regime == "RANGE":
-        for k in ("trend1", "mom", "vol", "orb", "trend5"): w[k] = w[k] * 0.3
+        for k in ("trend1", "mom", "vol", "orb", "trend5"):
+            w[k] = w[k] * 0.35
         c["mr"] = clamp(-z / 2.0, -1, 1) if abs(z) >= 1.2 else 0.0
         w["mr"] = 14
+
     S = sum(w[k] * c[k] for k in c)
     d = 1 if S >= DIR_THRESHOLD else -1 if S <= -DIR_THRESHOLD else 0
+
     adj = 0.0
     pen = 0.0
     trend_run = ind["er"] >= 0.30
     if d:
         room = levels["room_up"] if d > 0 else levels["room_dn"]
         adj = 10 * clamp((room - 0.7) / 1.0, -1, 1)
-        if trend_run: adj = max(adj, -3.0)
-        else: adj = max(adj, -6.0)
+        adj = max(adj, -3.0 if trend_run else -6.0)
+
     near_hi = (ind["day_hi"] - p) < 0.3 * scale
     near_lo = (p - ind["day_lo"]) < 0.3 * scale
     if not trend_run and ((d > 0 and near_hi) or (d < 0 and near_lo)):
         if vs["range_used"] > 1.8: pen += 10
         elif vs["range_used"] > 1.3: pen += 5
+
     if DEAD_ZONE[0] <= minutes_ny() <= DEAD_ZONE[1]: pen += 3
     if vs["iv_ratio"] > IV_EXPENSIVE: pen += IV_PENALTY
+
+    if not is_spy and d != 0 and sign(top50_data["bias"]) == d and abs(top50_data["bias"]) >= 0.35:
+        adj += 4.0
+
     conv = clamp(abs(S) + adj - pen, 0, 100)
-    return {"S": S, "dir": d, "conv": conv, "parts": {k: round(w[k] * c[k], 1) for k in c},
+    return {"symbol": symbol, "S": S, "dir": d, "conv": conv,
+            "parts": {k: round(w[k] * c[k], 1) for k in c},
             "adj": adj, "pen": pen, "z": z}
 
 
-# ========================= 12) META MODEL + THOMPSON =========================
+# ========================= 12) META & THOMPSON =========================
 def meta_features(sc, analog, ev_ratio, vs, regime):
     d = sc["dir"] or 1
     edge = (analog["p_up"] - 0.5) * d * 4 if analog else 0.0
@@ -1021,11 +1130,6 @@ def ts_update(strategy, win):
     if st["w"] + st["l"] > 200: st["w"] *= 0.9; st["l"] *= 0.9
 
 
-def ts_draw(strategy):
-    st = STATE["ts"].get(strategy, {"w": 0, "l": 0})
-    return random.betavariate(st["w"] + 2, st["l"] + 2)
-
-
 def perf_mult():
     t = LEDGER["closed_trades"][-20:]
     if len(t) < 10: return 1.0
@@ -1033,7 +1137,7 @@ def perf_mult():
     return clamp(0.6 + wr * 0.8, 0.6, 1.3)
 
 
-# ========================= 13) CANDIDATES + EV =========================
+# ========================= 13) CANDIDATE BUILDER =========================
 def leg_change(leg, move, horizon):
     g = leg["greeks"]
     delta, gamma, theta = g.get("delta") or 0.0, g.get("gamma") or 0.0, g.get("theta") or 0.0
@@ -1045,81 +1149,42 @@ def candidate_ev(c, moves):
     if not moves: return None
     pn = []
     for m in moves:
-        v = sum(s * leg_change(l, m, SHADOW_HORIZON) for l, s in c["legs_signed"])
+        v = leg_change(c["leg"], m, SHADOW_HORIZON)
         v = clamp(v, c["clip_lo"], c["clip_hi"])
         pn.append(v)
-    friction = 0.5 * sum(l["quote"]["spread"] for l, _ in c["legs_signed"])
+    friction = 0.5 * c["leg"]["quote"]["spread"]
     return (sum(pn) / len(pn) - friction) / c["max_loss_ps"]
 
 
-def build_single(typ, chain, moves, diag=None):
-    liquid = liquid_legs(chain, typ, TARGET_DELTA_MIN, TARGET_DELTA_MAX, diag)
+def build_best_single(underlying, typ, chain, moves, diag=None):
+    max_sp = MAX_SPREAD_PERCENT_SPY if underlying == PRIMARY_SYMBOL else MAX_SPREAD_PERCENT_STK
+    liquid = liquid_legs(chain, typ, TARGET_DELTA_MIN, TARGET_DELTA_MAX, max_sp, diag)
     legs = []
     for l in liquid:
-        if MIN_OPTION_ASK <= l["quote"]["ask"] <= MAX_OPTION_ASK: legs.append(l)
-        else: bump(diag, "ask_range")
-    legs.sort(key=lambda l: abs(abs(l["greeks"]["delta"]) - TARGET_DELTA) + l["quote"]["spread_percent"])
+        if MIN_OPTION_ASK <= l["quote"]["ask"] <= MAX_OPTION_ASK:
+            legs.append(l)
+        else:
+            bump(diag, "ask_range")
+
+    legs.sort(key=lambda l: abs(abs(l["greeks"]["delta"]) - TARGET_DELTA) + l["quote"]["spread_percent"] * 1.5)
     best = None
     for l in legs[:5]:
         ask = l["quote"]["ask"]
-        c = {"strategy": typ.upper(), "kind": "SINGLE", "legs_signed": [(l, 1)], "credit": False,
-             "max_loss_ps": ask * SINGLE_RISK_FRACTION, "cost_ps": ask, "width": None,
-             "clip_lo": -ask, "clip_hi": 1e9, "limit_cap": ask * 1.10}
+        c = {
+            "underlying": underlying,
+            "strategy": f"{underlying}_{typ.upper()}",
+            "kind": "SINGLE",
+            "leg": l,
+            "max_loss_ps": ask * SINGLE_RISK_FRACTION,
+            "cost_ps": ask,
+            "clip_lo": -ask,
+            "clip_hi": 1e9,
+            "limit_cap": ask * 1.08
+        }
         c["ev"] = candidate_ev(c, moves)
-        if best is None or (c["ev"] or -9) > (best["ev"] or -9): best = c
+        if best is None or (c["ev"] or -9) > (best["ev"] or -9):
+            best = c
     return best
-
-
-def build_vertical(kind, chain, moves, diag=None):
-    typ = "call" if kind in ("BULL_CALL_SPREAD", "BEAR_CALL_SPREAD") else "put"
-    debit = kind in ("BULL_CALL_SPREAD", "BEAR_PUT_SPREAD")
-    legs = liquid_legs(chain, typ, SPREAD_DELTA_MIN, SPREAD_DELTA_MAX, diag)
-    pairs = []
-    for a in legs:
-        for b in legs:
-            if a is b: continue
-            if kind == "BULL_CALL_SPREAD": lo, sh, ok = a, b, b["strike"] > a["strike"]
-            elif kind == "BEAR_PUT_SPREAD": lo, sh, ok = a, b, b["strike"] < a["strike"]
-            elif kind == "BULL_PUT_SPREAD": sh, lo, ok = a, b, a["strike"] > b["strike"]
-            else: sh, lo, ok = a, b, a["strike"] < b["strike"]
-            if not ok: continue
-            width = abs(lo["strike"] - sh["strike"])
-            if not SPREAD_MIN_WIDTH <= width <= SPREAD_MAX_WIDTH: continue
-            net = lo["quote"]["ask"] - sh["quote"]["bid"]
-            dl, ds = abs(lo["greeks"]["delta"]), abs(sh["greeks"]["delta"])
-            if debit:
-                if not 0 < net <= SPREAD_MAX_DEBIT or net >= width * 0.8 or ds >= dl: continue
-                score = abs(dl - TARGET_DELTA) * 3 + abs(ds - 0.25)
-                ml, mg = net, width - net
-            else:
-                cr = -net
-                if cr < SPREAD_MIN_CREDIT or cr >= width * 0.8 or dl >= ds or ds > 0.42: continue
-                score = abs(ds - 0.30) * 3 + abs(dl - 0.12)
-                ml, mg = width - cr, cr
-            score += lo["quote"]["spread_percent"] + sh["quote"]["spread_percent"]
-            pairs.append((score, lo, sh, width, net, ml, mg))
-    pairs.sort(key=lambda x: x[0])
-    best = None
-    for score, lo, sh, width, net, ml, mg in pairs[:10]:
-        c = {"strategy": kind, "kind": "SPREAD", "legs_signed": [(lo, 1), (sh, -1)], "credit": not debit,
-             "max_loss_ps": ml, "cost_ps": ml, "width": width, "clip_lo": -ml, "clip_hi": mg,
-             "limit_cap": net + max(0.02, abs(net) * 0.10)}
-        c["ev"] = candidate_ev(c, moves)
-        if best is None or (c["ev"] or -9) > (best["ev"] or -9): best = c
-    return best
-
-
-def candidate_strategies(d, vs, regime):
-    if d > 0:
-        return ["CALL"]
-    if d < 0:
-        return ["PUT"]
-    return []
-
-
-def build_candidate(strategy, chain, moves, diag=None):
-    if strategy in ("CALL", "PUT"): return build_single(strategy.lower(), chain, moves, diag)
-    return build_vertical(strategy, chain, moves, diag)
 
 
 # ========================= 14) SIZING =========================
@@ -1169,7 +1234,7 @@ def validate_symbol(s):
 
 def submit_order_payload(payload):
     validate_qty(int(payload.get("qty", 0)))
-    cid = f"SAFAA115-{today_ny().strftime('%Y%m%d')}-{uuid.uuid4().hex[:12]}"
+    cid = f"SAFAA116-{today_ny().strftime('%Y%m%d')}-{uuid.uuid4().hex[:12]}"
     payload["client_order_id"] = cid
     try:
         r = trading_api("POST", "/v2/orders", payload=payload)
@@ -1193,68 +1258,24 @@ def update_order_record(oid, order):
         save_ledger()
 
 
-def mleg_payload(meta, qty, price, closing, market=False):
-    long_sym, short_sym = meta["long_symbol"], meta["short_symbol"]
-    validate_symbol(long_sym); validate_symbol(short_sym)
-    if long_sym == short_sym: raise SafetyHalt("نفس العقد للرجلين.")
-    if closing:
-        legs = [{"symbol": long_sym, "ratio_qty": "1", "side": "sell", "position_intent": "sell_to_close"},
-                {"symbol": short_sym, "ratio_qty": "1", "side": "buy", "position_intent": "buy_to_close"}]
-    else:
-        legs = [{"symbol": long_sym, "ratio_qty": "1", "side": "buy", "position_intent": "buy_to_open"},
-                {"symbol": short_sym, "ratio_qty": "1", "side": "sell", "position_intent": "sell_to_open"}]
-    p = {"order_class": "mleg", "qty": str(qty), "time_in_force": "day", "legs": legs}
-    if market:
-        p["type"] = "market"
-    else:
-        price = round(float(price), 2)
-        if price == 0: price = 0.01
-        p.update(type="limit", limit_price=f"{price:.2f}")
-    return p
-
-
 def entry_frac_price(meta, snaps, frac):
-    if meta["kind"] == "SINGLE":
-        q = extract_quote(snaps.get(meta["symbol"]))
-        if not q: raise EntryBlocked("لا سعر حديث للعقد.")
-        if q["ask"] > meta["limit_cap"]: raise EntryBlocked("السعر ابتعد عن الحد.")
-        return round(max(0.01, q["bid"] + frac * (q["ask"] - q["bid"])), 2)
-    lq = extract_quote(snaps.get(meta["long_symbol"]))
-    sq = extract_quote(snaps.get(meta["short_symbol"]))
-    if not lq or not sq: raise EntryBlocked("لا أسعار حديثة للسبريد.")
-    best, worst = lq["bid"] - sq["ask"], lq["ask"] - sq["bid"]
-    if worst > meta["limit_cap"]: raise EntryBlocked("سعر السبريد ابتعد.")
-    price = round(best + frac * (worst - best), 2)
-    if meta["credit"] and price > -0.01: raise EntryBlocked("Credit غير كافٍ.")
-    if not meta["credit"] and price < 0.01: price = 0.01
-    return price
+    q = extract_quote(snaps.get(meta["symbol"]))
+    if not q: raise EntryBlocked("لا سعر حديث للعقد.")
+    if q["ask"] > meta["limit_cap"]: raise EntryBlocked("السعر ابتعد عن الحد.")
+    return round(max(0.01, q["bid"] + frac * (q["ask"] - q["bid"])), 2)
 
 
 def submit_entry(meta, step):
-    syms = [meta["symbol"]] if meta["kind"] == "SINGLE" else [meta["long_symbol"], meta["short_symbol"]]
-    for s in syms: validate_symbol(s)
-    snaps = get_option_snapshots(syms)
-
-    if meta["kind"] == "SINGLE":
-        price = entry_frac_price(meta, snaps, ENTRY_STEPS[step])
-        payload = {"symbol": meta["symbol"], "qty": str(meta["quantity"]), "side": "buy", "type": "limit",
-                   "time_in_force": "day", "limit_price": f"{price:.2f}", "position_intent": "buy_to_open"}
-        r = submit_order_payload(payload)
-        meta.update(status="PENDING_ENTRY", entry_step=step, step_at=utc_iso(), entry_limit=abs(price),
-                    entry_filled=0, entry_average_price=None, exit_order_id=None, exit_attempts=0,
-                    realized_pnl=meta.get("realized_pnl", 0.0), order_id=r["id"])
-    else:
-        lq = extract_quote(snaps.get(meta["long_symbol"]))
-        if not lq: raise EntryBlocked("لا سعر حديث للعقد الأول (Long).")
-        leg1_price = round(lq["bid"] + ENTRY_STEPS[step] * (lq["ask"] - lq["bid"]), 2)
-        leg1_price = max(0.01, leg1_price)
-        payload = {"symbol": meta["long_symbol"], "qty": str(meta["quantity"]), "side": "buy", "type": "limit",
-                   "time_in_force": "day", "limit_price": f"{leg1_price:.2f}", "position_intent": "buy_to_open"}
-        r = submit_order_payload(payload)
-        meta.update(status="PENDING_LEG1", entry_step=step, step_at=utc_iso(), leg1_limit=leg1_price,
-                    leg1_order_id=r["id"], entry_filled=0, exit_order_id=None, exit_attempts=0,
-                    realized_pnl=meta.get("realized_pnl", 0.0), order_id=r["id"])
-
+    validate_symbol(meta["symbol"])
+    snaps = get_option_snapshots([meta["symbol"]])
+    price = entry_frac_price(meta, snaps, ENTRY_STEPS[step])
+    payload = {"symbol": meta["symbol"], "qty": str(meta["quantity"]), "side": "buy", "type": "limit",
+               "time_in_force": "day", "limit_price": f"{price:.2f}", "position_intent": "buy_to_open"}
+    r = submit_order_payload(payload)
+    meta.update(status="PENDING_ENTRY", entry_step=step, step_at=utc_iso(), entry_limit=abs(price),
+                entry_filled=0, entry_average_price=None, exit_order_id=None, exit_attempts=0,
+                realized_pnl=meta.get("realized_pnl", 0.0), order_id=r["id"],
+                profit_shield_active=False)
     meta.setdefault("created_at", utc_iso())
     STATE["position_meta"][r["id"]] = meta
     save_state()
@@ -1269,99 +1290,42 @@ def entry_window_ok():
 
 
 def handle_entry_order(oid, meta):
-    if meta.get("status") == "PENDING_ENTRY":
-        order = get_order(meta.get("order_id", oid))
-        if not order: return
-        update_order_record(oid, order)
-        status = str(order.get("status", "")).lower()
-        filled = int(safe_float(order.get("filled_qty"), 0) or 0)
+    if meta.get("status") != "PENDING_ENTRY":
+        return
+    order = get_order(meta.get("order_id", oid))
+    if not order: return
+    update_order_record(oid, order)
+    status = str(order.get("status", "")).lower()
+    filled = int(safe_float(order.get("filled_qty"), 0) or 0)
 
-        if status in FINAL:
-            if filled > 0:
-                avg = abs(safe_float(order.get("filled_avg_price"), meta.get("entry_limit", 0.0)))
-                meta.update(status="OPEN", entry_filled=filled, entry_average_price=avg, risk_base=avg,
-                            opened_at=utc_iso(), peak_return=0.0, partial_done=False)
-                STATE["trades_today"] += 1
-                save_state()
-                telegram_send(f"✅ تم الدخول\n{meta['strategy']} × {filled} @ {avg:.2f}\nPAPER")
+    if status in FINAL:
+        if filled > 0:
+            avg = abs(safe_float(order.get("filled_avg_price"), meta.get("entry_limit", 0.0)))
+            meta.update(status="OPEN", entry_filled=filled, entry_average_price=avg, risk_base=avg,
+                        opened_at=utc_iso(), peak_return=0.0, partial_done=False, profit_shield_active=False)
+            STATE["trades_today"] += 1
+            save_state()
+            notify_local(f"تم الدخول | {meta['strategy']} × {filled} @ {avg:.2f}")
+        else:
+            STATE["position_meta"].pop(oid, None)
+            save_state()
+            nxt = int(meta.get("entry_step", 0)) + 1
+            if nxt < len(ENTRY_STEPS) and entry_window_ok():
+                try:
+                    submit_entry(meta, nxt)
+                    log.info("ENTRY ESCALATED -> step %s", nxt)
+                except (EntryBlocked, APIError) as exc:
+                    log.warning("ENTRY ESCALATION STOPPED: %s", exc)
             else:
-                STATE["position_meta"].pop(oid, None)
-                save_state()
-                nxt = int(meta.get("entry_step", 0)) + 1
-                if nxt < len(ENTRY_STEPS) and entry_window_ok():
-                    try:
-                        submit_entry(meta, nxt)
-                        log.info("ENTRY ESCALATED -> step %s", nxt)
-                    except (EntryBlocked, APIError) as exc:
-                        log.warning("ENTRY ESCALATION STOPPED: %s", exc)
-                else:
-                    log.info("ENTRY NOT FILLED (no more steps).")
-            return
-        if seconds_since(meta.get("step_at")) > ENTRY_STEP_SECONDS or force_exit_time_reached():
-            cancel_order(meta.get("order_id", oid))
-
-    elif meta.get("status") == "PENDING_LEG1":
-        leg1_id = meta.get("leg1_order_id")
-        order = get_order(leg1_id)
-        if not order: return
-        status = str(order.get("status", "")).lower()
-        filled = int(safe_float(order.get("filled_qty"), 0) or 0)
-
-        if status in FINAL:
-            if filled > 0:
-                meta["leg1_avg"] = safe_float(order.get("filled_avg_price"), meta.get("leg1_limit", 0.0))
-                meta["leg1_filled"] = filled
-                meta["status"] = "PENDING_LEG2"
-                snaps = get_option_snapshots([meta["short_symbol"]])
-                sq = extract_quote(snaps.get(meta["short_symbol"]))
-                leg2_price = round(sq["bid"] + 0.1 * (sq["ask"] - sq["bid"]), 2) if sq else 0.01
-                p2 = {"symbol": meta["short_symbol"], "qty": str(filled), "side": "sell", "type": "limit",
-                      "time_in_force": "day", "limit_price": f"{max(0.01, leg2_price):.2f}",
-                      "position_intent": "sell_to_open"}
-                r2 = submit_order_payload(p2)
-                meta.update(leg2_order_id=r2["id"], leg2_limit=leg2_price, step_at=utc_iso())
-                save_state()
-                log.info("LEG 1 FILLED! Firing LEG 2 (Short) -> %s", meta["short_symbol"])
-            else:
-                STATE["position_meta"].pop(oid, None)
-                save_state()
-            return
-        if seconds_since(meta.get("step_at")) > ENTRY_STEP_SECONDS or force_exit_time_reached():
-            cancel_order(leg1_id)
-
-    elif meta.get("status") == "PENDING_LEG2":
-        leg2_id = meta.get("leg2_order_id")
-        order2 = get_order(leg2_id)
-        if not order2: return
-        status2 = str(order2.get("status", "")).lower()
-        filled2 = int(safe_float(order2.get("filled_qty"), 0) or 0)
-
-        if status2 in FINAL:
-            if filled2 > 0:
-                leg2_avg = safe_float(order2.get("filled_avg_price"), meta.get("leg2_limit", 0.0))
-                net_avg = meta["leg1_avg"] - leg2_avg
-                risk_base = meta["width"] - abs(net_avg) if meta.get("credit") else abs(net_avg)
-                meta.update(status="OPEN", entry_filled=filled2, entry_average_price=abs(net_avg),
-                            risk_base=risk_base, opened_at=utc_iso(), peak_return=0.0, partial_done=False)
-                STATE["trades_today"] += 1
-                save_state()
-                telegram_send(f"✅ تم اصطياد السبريد (Legging)\n{meta['strategy']} × {filled2}\n"
-                              f"صافي التكلفة: {abs(net_avg):.2f}\nPAPER")
-            else:
-                log.warning("LEG 2 FAILED TO FILL! Converting to MARKET order to lock spread.")
-                p2_market = {"symbol": meta["short_symbol"], "qty": str(meta["leg1_filled"]), "side": "sell",
-                             "type": "market", "time_in_force": "day", "position_intent": "sell_to_open"}
-                r_market = submit_order_payload(p2_market)
-                meta["leg2_order_id"] = r_market["id"]
-                save_state()
-            return
-        if seconds_since(meta.get("step_at")) > 5:
-            cancel_order(leg2_id)
+                log.info("ENTRY NOT FILLED (no more steps).")
+        return
+    if seconds_since(meta.get("step_at")) > ENTRY_STEP_SECONDS or force_exit_time_reached():
+        cancel_order(meta.get("order_id", oid))
 
 
 def pnl_per_share(meta, exit_avg):
     e = safe_float(meta.get("entry_average_price"), 0.0)
-    return (e - exit_avg) if meta.get("credit") else (exit_avg - e)
+    return exit_avg - e
 
 
 def handle_exit_order(oid, meta):
@@ -1391,11 +1355,13 @@ def handle_exit_order(oid, meta):
             STATE["position_meta"].pop(oid, None)
             save_state(); save_ledger()
             ledger_event("TRADE_CLOSED", {"order": oid, "pnl": total, "reason": reason})
-            telegram_send(f"🔔 إغلاق {meta['strategy']}\nالسبب: {reason}\nالنتيجة: {format_money(total)}\nPAPER")
+            notify_local(f"إغلاق {meta['strategy']} | السبب: {reason} | النتيجة: {format_money(total)}")
         else:
             meta["status"] = "OPEN"
-            if reason == "PARTIAL" and filled > 0: meta["partial_done"] = True
-            else: meta["exit_attempts"] = int(meta.get("exit_attempts", 0)) + 1
+            if reason == "PARTIAL" and filled > 0:
+                meta["partial_done"] = True
+            else:
+                meta["exit_attempts"] = int(meta.get("exit_attempts", 0)) + 1
             save_state()
         return
     if seconds_since(meta.get("exit_submitted_at")) > EXIT_ORDER_TIMEOUT:
@@ -1405,7 +1371,7 @@ def handle_exit_order(oid, meta):
 def process_orders():
     for oid, meta in list(STATE["position_meta"].items()):
         try:
-            if meta.get("status") in ("PENDING_ENTRY", "PENDING_LEG1", "PENDING_LEG2"):
+            if meta.get("status") == "PENDING_ENTRY":
                 handle_entry_order(oid, meta)
             elif meta.get("status") == "PENDING_EXIT":
                 handle_exit_order(oid, meta)
@@ -1437,11 +1403,7 @@ def expected_positions():
     for m in STATE["position_meta"].values():
         q = int(m.get("entry_filled", 0))
         if m.get("status") != "OPEN" or q <= 0: continue
-        if m["kind"] == "SINGLE":
-            exp[m["symbol"]] = exp.get(m["symbol"], 0) + q
-        else:
-            exp[m["long_symbol"]] = exp.get(m["long_symbol"], 0) + q
-            exp[m["short_symbol"]] = exp.get(m["short_symbol"], 0) - q
+        exp[m["symbol"]] = exp.get(m["symbol"], 0) + q
     return exp
 
 
@@ -1455,7 +1417,7 @@ def reconcile():
     if bad:
         for s, e, a in bad: log.critical("MISMATCH %s expected=%s actual=%s", s, e, a)
         halt_bot("اختلاف بين المراكز الفعلية والسجل المحلي.")
-        telegram_send("⛔ اختلاف في المراكز، إيقاف احترازي.")
+        notify_local("اختلاف في المراكز، إيقاف احترازي.")
         return False
     return True
 
@@ -1466,71 +1428,85 @@ def periodic_reconcile():
     return reconcile()
 
 
-# ========================= 17) POSITION MANAGEMENT =========================
+# ========================= 17) PROFIT LOCK LADDER & POSITION MANAGEMENT =========================
 def position_mark(meta, snaps):
-    if meta["kind"] == "SINGLE":
-        q = extract_quote(snaps.get(meta["symbol"]))
-        if not q: return None
-        return {"ret": (q["bid"] - meta["entry_average_price"]) / meta["entry_average_price"]}
-    lq = extract_quote(snaps.get(meta["long_symbol"]))
-    sq = extract_quote(snaps.get(meta["short_symbol"]))
-    if not lq or not sq: return None
-    e = meta["entry_average_price"]
-    pnl = (lq["bid"] - sq["ask"]) - (-e if meta["credit"] else e)
-    return {"ret": pnl / meta["risk_base"]}
+    q = extract_quote(snaps.get(meta["symbol"]))
+    if not q: return None
+    return {"ret": (q["bid"] - meta["entry_average_price"]) / meta["entry_average_price"]}
 
 
-def decide_exit(meta, ret, held, price):
+def decide_exit(meta, ret, held, underlying_price):
     peak = max(meta.get("peak_return", 0.0), ret)
-    meta["peak_return"] = peak; meta["last_return"] = ret
+    meta["peak_return"] = peak
+    meta["last_return"] = ret
     d = meta.get("dir", 1)
-    if ret <= -HARD_STOP: return "HARD_STOP"
-    inval = meta.get("inval")
-    if price and inval and held >= 90 and (price - inval) * d < 0: return "INVALIDATION"
-    if peak >= BREAKEVEN_AFTER and ret < 0.05: return "BREAKEVEN_STOP"
-    if ret >= TP_FULL: return "TAKE_PROFIT"
-    if peak >= TRAIL_ACTIVATE and peak - ret >= max(0.12, 0.30 * peak): return "TRAILING"
 
-    if meta.get("pre_breakout") and peak >= 0.15:
-        ind_ctx = CTX.get("ind")
-        sc_ctx = CTX.get("score")
-        if ind_ctx and sc_ctx:
-            mom_val = sc_ctx.get("parts", {}).get("mom", 0.0)
-            if (d > 0 and mom_val <= 0) or (d < 0 and mom_val >= 0) or ind_ctx.get("vr", 1) < 0.8:
-                return "MOMENTUM_DEATH"
+    if ret <= -HARD_STOP:
+        return "HARD_STOP"
+
+    if peak >= SHIELD_TRIGGER:
+        if not meta.get("profit_shield_active"):
+            meta["profit_shield_active"] = True
+            log.info("تفعيل درع حماية الربح | %s | القمة=%.1f%%", meta["strategy"], peak * 100)
+        if ret <= SHIELD_FLOOR:
+            return "PROFIT_SHIELD_LOCK"
+
+    if not meta.get("partial_done") and int(meta["entry_filled"]) >= 2 and ret >= PARTIAL_AT:
+        return "PARTIAL"
+
+    if meta.get("partial_done") and ret <= 0.10:
+        return "POST_PARTIAL_LOCK"
+
+    if ret >= TP_FULL:
+        return "TAKE_PROFIT"
+
+    if peak >= TRAIL_STAGE_2:
+        if peak - ret >= max(0.08, 0.22 * peak):
+            return "TIGHT_TRAILING_PROFIT"
+    elif peak >= TRAIL_STAGE_1:
+        if peak - ret >= max(0.07, 0.30 * peak):
+            return "TRAILING_PROFIT"
+
+    if peak >= 0.14 and ret > 0.04:
+        top50_bias = _CACHE["top50"][1].get("bias", 0.0)
+        if (d > 0 and top50_bias <= -0.35) or (d < 0 and top50_bias >= 0.35):
+            return "TOP50_REVERSAL_LOCK"
+
+    inval = meta.get("inval")
+    if underlying_price and inval and held >= 90 and (underlying_price - inval) * d < 0:
+        return "INVALIDATION"
 
     tgt = meta.get("target")
-    if price and tgt and ret > 0.05 and (price - tgt) * d >= -0.02: return "TARGET_LEVEL"
+    if underlying_price and tgt and ret > 0.05 and (underlying_price - tgt) * d >= -0.02:
+        if peak < TRAIL_STAGE_1:
+            if not meta.get("partial_done") and int(meta["entry_filled"]) >= 2:
+                return "PARTIAL"
+            return "TARGET_LEVEL"
+
     sc = CTX.get("score")
-    if sc and held >= 120 and sc["dir"] == -d and sc["conv"] >= REVERSAL_CONV and ret < 0.15: return "REVERSAL"
-    if held > TIME_STOP_SEC and abs(ret) < 0.08 and not meta.get("partial_done"): return "TIME_STOP"
-    if not meta.get("partial_done") and int(meta["entry_filled"]) >= 2 and ret >= PARTIAL_AT: return "PARTIAL"
+    if sc and sc.get("symbol") == meta.get("underlying") and held >= 120 and sc["dir"] == -d and sc["conv"] >= REVERSAL_CONV and ret < 0.15:
+        return "REVERSAL"
+
+    if held > TIME_STOP_SEC and abs(ret) < 0.06 and not meta.get("partial_done") and peak < SHIELD_TRIGGER:
+        return "TIME_STOP"
+
     return None
 
 
 def exit_position(oid, meta, qty, reason, snaps, market=False):
     if meta.get("exit_order_id"): return
     attempts = int(meta.get("exit_attempts", 0))
-    if attempts >= 2 or (reason in ("TIME_EXIT", "NEWS_EXIT") and attempts >= 1): market = True
-    if meta["kind"] == "SINGLE":
-        validate_symbol(meta["symbol"])
-        q = extract_quote(snaps.get(meta["symbol"]))
-        p = {"symbol": meta["symbol"], "qty": str(qty), "side": "sell", "time_in_force": "day",
-             "position_intent": "sell_to_close"}
-        if market or not q:
-            p["type"] = "market"
-        else:
-            pad = max(0.01, q["bid"] * 0.05) * (1 + attempts)
-            p.update(type="limit", limit_price=f"{max(0.01, round(q['bid'] - pad, 2)):.2f}")
+    if attempts >= 2 or (reason in ("TIME_EXIT", "NEWS_EXIT", "PROFIT_SHIELD_LOCK") and attempts >= 1):
+        market = True
+    validate_symbol(meta["symbol"])
+    q = extract_quote(snaps.get(meta["symbol"]))
+    p = {"symbol": meta["symbol"], "qty": str(qty), "side": "sell", "time_in_force": "day",
+         "position_intent": "sell_to_close"}
+    if market or not q:
+        p["type"] = "market"
     else:
-        lq = extract_quote(snaps.get(meta["long_symbol"]))
-        sq = extract_quote(snaps.get(meta["short_symbol"]))
-        if market or not lq or not sq:
-            p = mleg_payload(meta, qty, 0, closing=True, market=True)
-        else:
-            net = sq["ask"] - lq["bid"]
-            pad = max(0.01, abs(net) * 0.05) * (1 + attempts)
-            p = mleg_payload(meta, qty, net + pad, closing=True)
+        pad = max(0.01, q["bid"] * 0.04) * (1 + attempts)
+        p.update(type="limit", limit_price=f"{max(0.01, round(q['bid'] - pad, 2)):.2f}")
     r = submit_order_payload(p)
     meta.update(exit_order_id=r["id"], exit_submitted_at=utc_iso(), exit_qty=qty, exit_reason=reason,
                 status="PENDING_EXIT")
@@ -1539,17 +1515,22 @@ def exit_position(oid, meta, qty, reason, snaps, market=False):
     log.warning("EXIT %s | %s | Qty=%s | %s", reason, meta["strategy"], qty, p.get("type"))
 
 
-def ctx_price():
-    ind = CTX.get("ind")
-    if ind and CTX.get("ts", 0) > time.time() - 180: return ind["price"]
-    return None
+def live_underlying_price(underlying):
+    if underlying == PRIMARY_SYMBOL:
+        ind = CTX.get("ind")
+        if ind and CTX.get("ts", 0) > time.time() - 180:
+            return ind["price"]
+    try:
+        bs = get_symbol_bars(underlying, hours=2)
+        return bs[-1]["close"] if bs else None
+    except Exception:
+        return None
 
 
 def manage_one(oid, meta):
     qty = int(meta.get("entry_filled", 0))
     if qty <= 0: return
-    syms = [meta["symbol"]] if meta["kind"] == "SINGLE" else [meta["long_symbol"], meta["short_symbol"]]
-    snaps = get_option_snapshots(syms)
+    snaps = get_option_snapshots([meta["symbol"]])
     mark = position_mark(meta, snaps)
     forced = "TIME_EXIT" if force_exit_time_reached() else ("NEWS_EXIT" if news_state() == "FLAT" else None)
     if forced:
@@ -1559,9 +1540,11 @@ def manage_one(oid, meta):
         log.warning("لا سعر حديث للمركز %s", oid)
         return
     held = seconds_since(meta.get("opened_at"))
-    reason = decide_exit(meta, mark["ret"], held, ctx_price())
-    log.info("POSITION %s | ret=%.1f%% | peak=%.1f%% | %s", meta["strategy"], mark["ret"] * 100,
-             meta.get("peak_return", 0) * 100, reason or "HOLD")
+    u_price = live_underlying_price(meta.get("underlying", PRIMARY_SYMBOL))
+    reason = decide_exit(meta, mark["ret"], held, u_price)
+    log.info("POSITION %s | ret=%.1f%% | peak=%.1f%% | shield=%s | %s",
+             meta["strategy"], mark["ret"] * 100, meta.get("peak_return", 0) * 100,
+             meta.get("profit_shield_active", False), reason or "HOLD")
     save_state()
     if reason == "PARTIAL":
         exit_position(oid, meta, max(1, qty // 2), "PARTIAL", snaps)
@@ -1584,14 +1567,14 @@ def manage_positions():
 
 # ========================= 18) CONTEXT + SHADOW =========================
 def build_context():
-    bars = get_spy_bars()
+    bars = get_symbol_bars(PRIMARY_SYMBOL, hours=8)
     sb = session_bars(bars)
     if len(sb) < MIN_SESSION_BARS: raise MarketDataUnavailable("جلسة قصيرة.")
     ind = compute_indicators(sb)
     rows = day_feature_rows(sb)
     feat = rows[-1]["feat"] if rows and rows[-1]["i"] == len(sb) - 1 else None
     CTX.update(ind=ind, sb=sb, feat=feat, regime=classify_regime(ind), ts=time.time(),
-               candle_id=hashlib.sha256(f"{UNDERLYING}|{ind['t']}".encode()).hexdigest()[:24])
+               candle_id=hashlib.sha256(f"{PRIMARY_SYMBOL}|{ind['t']}".encode()).hexdigest()[:24])
     return CTX
 
 
@@ -1628,7 +1611,7 @@ def resolve_shadow():
         save_ledger(); save_state()
 
 
-# ========================= 19) DECISION ENGINE =========================
+# ========================= 19) MULTI-ASSET DECISION ENGINE =========================
 def validate_entry(d):
     ensure_not_halted()
     if not market_open(): raise EntryBlocked("السوق مغلق.")
@@ -1636,14 +1619,12 @@ def validate_entry(d):
     if force_exit_time_reached(): raise EntryBlocked("وقت الإغلاق.")
     if news_state(): raise EntryBlocked("نافذة خبر اقتصادي.")
     check_daily_risk()
-    metas = STATE["position_meta"]
-    if len(metas) >= MAX_OPEN_POSITIONS: raise EntryBlocked("حد المراكز.")
-    if len(metas) == 1:
-        m = next(iter(metas.values()))
-        if not (m.get("status") == "OPEN" and m.get("dir") == d and m.get("peak_return", 0) >= ADD_ON_MIN_RETURN):
-            raise EntryBlocked("لا إضافة: المركز الحالي لم يثبت.")
-    if STATE["trades_today"] >= MAX_TRADES_PER_DAY: raise EntryBlocked("حد صفقات اليوم.")
-    if STATE["consecutive_losses"] >= MAX_CONSECUTIVE_LOSSES: raise EntryBlocked("خسائر متتالية.")
+    if len(STATE["position_meta"]) >= MAX_OPEN_POSITIONS:
+        raise EntryBlocked("حد المراكز المفتوحة (1).")
+    if STATE["trades_today"] >= MAX_TRADES_PER_DAY:
+        raise EntryBlocked("حد صفقات اليوم.")
+    if STATE["consecutive_losses"] >= MAX_CONSECUTIVE_LOSSES:
+        raise EntryBlocked("خسائر متتالية.")
     last_loss = STATE.get("last_loss_at")
     if last_loss:
         left = LOSS_COOLDOWN_SEC - seconds_since(last_loss)
@@ -1651,121 +1632,150 @@ def validate_entry(d):
             raise EntryBlocked(f"تهدئة بعد خسارة ({int(left)} ثانية متبقية)")
 
 
-def evaluate_and_enter():
-    ind, regime = CTX["ind"], CTX["regime"]
-    price, scale = ind["price"], ind["scale"]
-    chain = None
-    try:
-        chain = build_chain(price)
-    except (APIError, EntryBlocked) as exc:
-        note_reject(f"لا سلسلة خيارات: {exc}")
-    analog = analog_forecast(CTX.get("feat"))
-    vs = vol_state(ind, chain)
-    levels = collect_levels(price, ind, chain, scale)
-    heavy_val = heavy_bias()
-    sc = score_market(ind, chain, vs, regime, heavy_val, analog, levels)
-    CTX["score"] = sc
-    d, conv = sc["dir"], sc["conv"]
-    why = (f"SPY {price:.2f} | {regime} | S={sc['S']:+.1f} dir={d:+d} conv={conv:.0f} | VWAPσ={sc['z']:+.2f} "
-           f"| IV/RV={vs['iv_ratio']:.2f} | range={vs['range_used']:.2f} | heavy={heavy_val:+.2f} | "
-           f"analog={'%.0f%%' % (analog['p_up'] * 100) if analog else 'n/a'} | parts={sc['parts']}")
-    log.info(why)
-    STATE["last_decision"] = why
+def evaluate_symbol_opportunity(symbol, top50_data, is_primary=False):
+    if is_primary:
+        ind, regime = CTX["ind"], CTX["regime"]
+        analog = analog_forecast(CTX.get("feat"))
+    else:
+        bars = get_symbol_bars(symbol, hours=8)
+        sb = session_bars(bars)
+        if len(sb) < MIN_SESSION_BARS:
+            return None
+        ind = compute_indicators(sb)
+        regime = classify_regime(ind)
+        analog = None
 
-    need = CONV_MIN
-    if minutes_ny() >= 13 * 60 + 30:
-        need += LATE_CONV_BONUS
+    price, scale = ind["price"], ind["scale"]
+    try:
+        chain = build_chain_for_symbol(symbol, price)
+    except (APIError, EntryBlocked) as exc:
+        note_reject(f"{symbol} chain: {exc}")
+        return None
+
+    vs = vol_state(symbol, ind, chain)
+    levels = collect_levels(symbol, price, ind, chain, scale)
+    sc = score_asset(symbol, ind, chain, vs, regime, top50_data, analog, levels)
+    if is_primary:
+        CTX["score"] = sc
+
+    d, conv = sc["dir"], sc["conv"]
+    need = CONV_MIN + (LATE_CONV_BONUS if minutes_ny() >= 13 * 60 + 30 else 0)
     is_pre_breakout = False
 
-    # [v115.4] صائد الانفجارات يشترط توافق الاتجاه مع heavy وعدم معاكسة S بشدة
-    if chain and ind.get("squeeze") and vs["iv_ratio"] < 1.15:
-        if heavy_val >= 0.55 and sc["S"] >= 0 and ind["vwap"] - price < ind["scale"]:
+    if ind.get("squeeze") and vs["iv_ratio"] < 1.15:
+        bias_check = top50_data["bias"] if is_primary else top50_data["scores"].get(symbol, 0.0)
+        if bias_check >= 0.50 and sc["S"] >= 0 and ind["vwap"] - price < scale:
             d = 1; need = SQUEEZE_CONV_MIN; is_pre_breakout = True
-            log.info("🔥 SQUEEZE HUNTER: CALL قبل الانفجار")
-        elif heavy_val <= -0.55 and sc["S"] <= 0 and price - ind["vwap"] < ind["scale"]:
+        elif bias_check <= -0.50 and sc["S"] <= 0 and price - ind["vwap"] < scale:
             d = -1; need = SQUEEZE_CONV_MIN; is_pre_breakout = True
-            log.info("🔥 SQUEEZE HUNTER: PUT قبل الانفجار")
 
-    if d == 0:
-        reason = f"اتجاه محايد (|S|={abs(sc['S']):.1f} < {DIR_THRESHOLD})"
-        note_reject(reason)
-        STATE["last_decision"] += f"\n→ مرفوض: {reason}"
-        save_state()
-        return None
-    if not chain:
-        STATE["last_decision"] += "\n→ مرفوض: لا سلسلة خيارات"
-        save_state()
+    if d == 0 or conv < need:
+        if is_primary:
+            STATE["last_decision"] = f"SPY {price:.2f} | S={sc['S']:+.1f} | conv={conv:.0f}/{need} | Top50={top50_data['bias']:+.2f}"
         return None
 
-    mx0 = meta_features(sc, analog, None, vs, regime)
-
+    typ = "call" if d > 0 else "put"
     moves = [f * scale * 0.7 for f in analog["fwds"]] if analog else None
-    best, best_score = None, -1e9
     diag = {}
-    ev_seen = []
-    for strat in candidate_strategies(d, vs, regime):
+    cand = build_best_single(symbol, typ, chain, moves, diag)
+    if not cand:
+        note_reject(f"{symbol} لا عقد مناسب: {diag}")
+        return None
+
+    if analog is not None and (cand["ev"] is None or cand["ev"] < MIN_EV_RATIO):
+        note_reject(f"{symbol} EV منخفض: {cand['ev']}")
+        return None
+
+    priority = conv + (cand["ev"] * 100 if cand["ev"] else 3.0) - (cand["leg"]["quote"]["spread_percent"] * 50)
+    if is_primary:
+        priority += 3.0
+
+    return {
+        "symbol": symbol, "dir": d, "conv": conv, "sc": sc, "ind": ind, "regime": regime,
+        "vs": vs, "levels": levels, "analog": analog, "cand": cand, "priority": priority,
+        "is_pre_breakout": is_pre_breakout
+    }
+
+
+def evaluate_and_enter():
+    top50_data = scan_top_50()
+    opportunities = []
+
+    spy_opp = evaluate_symbol_opportunity(PRIMARY_SYMBOL, top50_data, is_primary=True)
+    if spy_opp:
+        opportunities.append(spy_opp)
+
+    for mover in top50_data.get("movers", []):
+        sym = mover["symbol"]
         try:
-            c = build_candidate(strat, chain, moves, diag)
-        except Exception:
-            log.exception("candidate %s", strat); continue
-        if not c: continue
-        ev = c["ev"]
-        ev_seen.append(ev)
-        if analog is not None and (ev is None or ev < MIN_EV_RATIO):
-            bump(diag, "ev_low"); continue
-        s = (ev if ev is not None else 0.02) * (0.6 + ts_draw(strat))
-        if s > best_score: best, best_score = c, s
-    pick = best["strategy"] if best else None
-    ev = best["ev"] if best else None
-    mx = meta_features(sc, analog, ev, vs, regime) if best else mx0
+            opp = evaluate_symbol_opportunity(sym, top50_data, is_primary=False)
+            if opp and opp["dir"] == mover["dir"]:
+                opportunities.append(opp)
+        except Exception as exc:
+            log.warning("تخطي فحص %s: %s", sym, exc)
+
+    if not opportunities:
+        save_state()
+        return None
+
+    opportunities.sort(key=lambda x: x["priority"], reverse=True)
+    best_opp = opportunities[0]
+    best = best_opp["cand"]
+    sc = best_opp["sc"]
+    ind = best_opp["ind"]
+    conv = best_opp["conv"]
+    d = best_opp["dir"]
+    ev = best["ev"]
+
+    mx = meta_features(sc, best_opp["analog"], ev, best_opp["vs"], best_opp["regime"])
     p_meta = meta_predict(mx)
-    reason = None
-    if conv < need:
-        reason = f"قناعة {conv:.0f} < {need}"
-    elif not best:
-        evs = [e for e in ev_seen if e is not None]
-        ev_txt = f" | أفضل EV={max(evs):.3f}" if evs else ""
-        reason = f"لا عقد مناسب | تشخيص={diag}{ev_txt}"
-    elif STATE["meta_n"] >= META_MIN_N and p_meta < META_MIN_P:
-        reason = f"النموذج الثاني يرفض (p={p_meta:.2f})"
-    if not reason:
-        try:
-            validate_entry(d)
-            equity = get_equity()
-            mult = clamp(0.5 + (p_meta - 0.4) * 3, 0.5, 1.6) if STATE["meta_n"] >= META_MIN_N else 1.0
-            qty = size_position(best, equity, conv, mult)
-            if qty < 1: raise EntryBlocked("رأس المال لا يسمح بحجم دخول.")
-            lg = best["legs_signed"]
-            meta = {"kind": best["kind"], "strategy": best["strategy"], "dir": d, "credit": best["credit"],
-                    "quantity": qty, "width": best["width"], "limit_cap": best["limit_cap"],
-                    "option_type": lg[0][0]["type"], "expiration": lg[0][0]["expiration"],
-                    "inval": price - d * STOP_ATR_MULT * scale,
-                    "target": levels["target_up"] if d > 0 else levels["target_dn"],
-                    "conv": conv, "ev_text": f"{ev:.2f}" if ev is not None else "-",
-                    "pre_breakout": is_pre_breakout}
-            if best["kind"] == "SINGLE":
-                meta["symbol"] = lg[0][0]["symbol"]
-            else:
-                meta.update(long_symbol=lg[0][0]["symbol"], short_symbol=lg[1][0]["symbol"],
-                            long_strike=lg[0][0]["strike"], short_strike=lg[1][0]["strike"])
-            r = submit_entry(meta, 0)
-            telegram_send(f"🚨 أمر دخول\n{best['strategy']} × {qty}\nSPY {price:.2f} | {regime}\n"
-                          f"قناعة {conv:.0f} | EV {meta['ev_text']} | meta {p_meta:.2f}\nPAPER")
-            record_shadow(sc, ind, pick, mx, True, "ENTERED")
-            return r
-        except EntryBlocked as exc:
-            reason = str(exc)
-    note_reject(reason)
-    STATE["last_decision"] += f"\n→ مرفوض: {reason}"
-    save_state()
-    if conv >= SHADOW_MIN_SCORE: record_shadow(sc, ind, pick, mx, False, reason)
-    return None
+
+    try:
+        validate_entry(d)
+        equity = get_equity()
+        mult = clamp(0.5 + (p_meta - 0.4) * 3, 0.5, 1.6) if STATE["meta_n"] >= META_MIN_N else 1.0
+        qty = size_position(best, equity, conv, mult)
+        if qty < 1:
+            raise EntryBlocked("رأس المال لا يسمح بحجم دخول.")
+
+        leg = best["leg"]
+        meta = {
+            "kind": "SINGLE",
+            "underlying": best_opp["symbol"],
+            "strategy": best["strategy"],
+            "symbol": leg["symbol"],
+            "dir": d,
+            "credit": False,
+            "quantity": qty,
+            "limit_cap": best["limit_cap"],
+            "option_type": leg["type"],
+            "expiration": leg["expiration"],
+            "dte": leg["dte"],
+            "inval": ind["price"] - d * STOP_ATR_MULT * ind["scale"],
+            "target": best_opp["levels"]["target_up"] if d > 0 else best_opp["levels"]["target_dn"],
+            "conv": conv,
+            "ev_text": f"{ev:.2f}" if ev is not None else "-",
+            "pre_breakout": best_opp["is_pre_breakout"]
+        }
+        r = submit_entry(meta, 0)
+        summary = (f"أمر دخول | {best['strategy']} × {qty} (DTE={leg['dte']}) | "
+                   f"السعر: {ind['price']:.2f} | قناعة: {conv:.0f} | Top50: {top50_data['bias']:+.2f}")
+        STATE["last_decision"] = summary
+        notify_local(summary)
+        if best_opp["symbol"] == PRIMARY_SYMBOL:
+            record_shadow(sc, ind, best["strategy"], mx, True, "ENTERED")
+        return r
+    except EntryBlocked as exc:
+        note_reject(str(exc))
+        STATE["last_decision"] = f"مرفوض ({best['strategy']}): {exc}"
+        save_state()
+        return None
 
 
-# ========================= 20) NOTIFICATIONS / REPORTS =========================
-def telegram_send(msg):
+# ========================= 20) LOGGING & REPORTS =========================
+def notify_local(msg):
     text = str(msg)
-    log.info("📣 %s", text.replace("\n", " | "))
+    log.info("EVENT: %s", text.replace("\n", " | "))
     try:
         with open(BASE_DIR / "safaa_notifications.log", "a", encoding="utf-8") as f:
             f.write(f"{utc_iso()}\n{text}\n\n")
@@ -1774,52 +1784,20 @@ def telegram_send(msg):
     return True
 
 
-def hit_rates(recs):
-    by_pick, by_hour = {}, {}
-    for r in recs:
-        for table, key in ((by_pick, r.get("pick") or "-"), (by_hour, r.get("hour"))):
-            w, n = table.get(key, (0, 0)); table[key] = (w + r["y"], n + 1)
-    return by_pick, by_hour
-
-
 def stats_message(today_only=False):
-    recs = [r for r in LEDGER["shadow"] if r.get("resolved") and r.get("y") is not None]
-    if today_only:
-        recs = [r for r in recs if parse_ts(r["t"]).astimezone(NY).date() == today_ny()]
     closed = LEDGER["closed_trades"]
     if today_only:
         closed = [t for t in closed if parse_ts(t["closed_at"]).astimezone(NY).date() == today_ny()]
-    lines = [f"📊 {'تقرير اليوم' if today_only else 'إحصائيات'} v{VERSION}"]
+    lines = [f"تقرير {'اليوم' if today_only else 'الإحصائيات'} v{VERSION}"]
     wins = sum(1 for t in closed if t["pnl"] > 0)
     lines.append(f"صفقات مغلقة: {len(closed)} | رابحة: {wins} | صافي: {format_money(sum(t['pnl'] for t in closed))}")
-    if recs:
-        bp, bh = hit_rates(recs)
-        lines.append(f"إشارات الظل: {len(recs)} | إصابة: {sum(r['y'] for r in recs) / len(recs) * 100:.0f}%")
-        lines.append("حسب الاستراتيجية: " + " | ".join(f"{k} {w / n * 100:.0f}% ({n})" for k, (w, n) in bp.items()))
-        lines.append("حسب الساعة: " + " | ".join(f"{k}h {w / n * 100:.0f}% ({n})" for k, (w, n) in sorted(bh.items())))
-    lines.append(f"عينات النموذج الثاني: {STATE['meta_n']}")
     if STATE.get("day_rejects"):
         top = sorted(STATE["day_rejects"].items(), key=lambda x: -x[1])[:8]
         lines.append("أكثر أسباب الرفض: " + " | ".join(f"{k} ({v})" for k, v in top))
     return "\n".join(lines)
 
 
-def status_message():
-    try:
-        a = get_account()
-        halted = STATE.get("halted")
-        return "\n".join([f"💎 صَفاء التحليل v{VERSION} | PAPER",
-                          f"الحالة: {'متوقف: ' + str(STATE.get('halt_reason')) if halted else 'يعمل'}",
-                          f"Equity: {format_money(a.get('equity'))}",
-                          f"صافي اليوم: {format_money(STATE.get('daily_pnl', 0))}",
-                          f"صفقات اليوم: {STATE['trades_today']} | خسائر متتالية: {STATE['consecutive_losses']}",
-                          f"مراكز قائمة: {len(STATE['position_meta'])}",
-                          "تحليل احتمالي — لا ضمان للربح."])
-    except Exception as exc:
-        return f"تعذر استخراج الحالة: {exc}"
-
-
-def poll_telegram():
+def poll_control_files():
     halt_file = BASE_DIR / "HALT"
     resume_file = BASE_DIR / "RESUME"
     try:
@@ -1839,7 +1817,7 @@ def poll_telegram():
 def maybe_daily_report():
     n = ny_now()
     if n.weekday() >= 5 or minutes_ny() < 16 * 60 + 5 or STATE.get("report_day") == today_str(): return
-    telegram_send(stats_message(True))
+    notify_local(stats_message(True))
     bdir = BASE_DIR / "backup"; bdir.mkdir(exist_ok=True)
     for f in (STATE_FILE, LEDGER_FILE):
         if f.exists(): shutil.copy(f, bdir / f"{today_str()}_{f.name}")
@@ -1850,7 +1828,7 @@ def maybe_daily_report():
 # ========================= 21) MAIN CYCLE =========================
 def run_one_cycle():
     try:
-        poll_telegram()
+        poll_control_files()
         refresh_daily_baseline()
         maybe_daily_report()
         if not market_open():
@@ -1871,11 +1849,11 @@ def run_one_cycle():
         resolve_shadow()
         if STATE.get("halted"):
             log_throttled("halted", 300,
-                          f"⛔ متوقف: {STATE.get('halt_reason')} ({STATE.get('halt_scope')})")
+                          f"متوقف: {STATE.get('halt_reason')} ({STATE.get('halt_scope')})")
             return
         if not periodic_reconcile(): return
         if force_exit_time_reached() or not entry_time_allowed(): return
-        if CTX.get("ts", 0) < time.time() - SPY_MAX_BAR_AGE: return
+        if CTX.get("ts", 0) < time.time() - MAX_BAR_AGE: return
         if CTX.get("candle_id") == STATE.get("last_candle_id"): return
         STATE["last_candle_id"] = CTX["candle_id"]
         save_state()
@@ -1898,24 +1876,20 @@ def startup_checks():
     if a.get("status") != "ACTIVE": raise SafetyHalt("الحساب ليس ACTIVE.")
     if a.get("trading_blocked") or a.get("account_blocked"): raise SafetyHalt("الحساب محظور.")
     if safe_float(a.get("equity"), 0) <= 0: raise SafetyHalt("Equity غير صالح.")
-    log.info("STARTUP OK | Equity=%s | Paper", a.get("equity"))
+    log.info("STARTUP OK | Equity=%s | Paper | Top50 Enabled", a.get("equity"))
 
 
 def main():
-    log.warning("SAFAA v%s | PAPER ONLY | MODE=%s", VERSION, STRATEGY_MODE)
+    log.warning("SAFAA v%s | PAPER ONLY | SPY + TOP 50 LEADERS", VERSION)
     acquire_instance_lock()
     startup_checks()
     initialize_storage()
-    log.warning("الحالة: halted=%s | السبب=%s | النوع=%s | صفقات اليوم=%s | خسائر متتالية=%s | المجلد=%s",
-                STATE.get("halted"), STATE.get("halt_reason"), STATE.get("halt_scope"),
-                STATE.get("trades_today"), STATE.get("consecutive_losses"), BASE_DIR.resolve())
     if RESET_HALT_ON_START and STATE.get("halted"):
         STATE.update(halted=False, halt_reason=None, halt_scope=None)
         save_state()
-        log.warning("تم رفع الإيقاف عند البدء (RESET_HALT_ON_START). سيُعاد فحص المراكز الآن.")
     ensure_analog()
     reconcile()
-    telegram_send(f"💎 صَفاء التحليل v{VERSION} بدأ.\nAdaptive Engine | PAPER ONLY")
+    notify_local(f"صَفاء التحليل v{VERSION} بدأ | PAPER ONLY")
     try:
         while True:
             t0 = time.monotonic()
@@ -1923,7 +1897,7 @@ def main():
             time.sleep(max(1, SCAN_SECONDS - (time.monotonic() - t0)))
     except KeyboardInterrupt:
         log.warning("Manual shutdown.")
-    telegram_send(f"⛔ صَفاء التحليل v{VERSION} توقف.")
+    notify_local(f"صَفاء التحليل v{VERSION} توقف.")
 
 
 if __name__ == "__main__":
